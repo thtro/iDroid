@@ -307,6 +307,8 @@
     <string name="settings_turnip_ubwc_hint">UBWC مفعّل + تلميح العلامة</string>
     <string name="settings_turnip_ubwc">UBWC مفعّل</string>
     <string name="settings_turnip_sysmem">الرجوع إلى ذاكرة النظام</string>
+    <string name="settings_dynamic_passes">العرض الديناميكي</string>
+    <string name="settings_dynamic_passes_detail">متوقف افتراضيًا. جرّبه إذا ظهرت إطارات سوداء حول الطبقات شبه الشفافة، كما في Galaxy Tab S11 (Mali-G925). يخفض عادةً معدل الإطارات، ولا يغيّر شيئًا في وحدات GPU التي تعرض بهذه الطريقة أصلًا.</string>
     <string name="settings_performance">طبقة الأداء</string>
     <string name="settings_performance_detail">معدل الإطارات الفعلي وتحديث الشاشة والهدف في النظام الضيف</string>
     <string name="settings_feedback">الإبلاغ عن مشكلة</string>

@@ -1002,9 +1002,17 @@ public final class SettingsActivity extends Activity {
                             R.drawable.ic_ui_home_display, indigo);
                 }
             }
+        }
+        if (Gpu.carriesBundledDriver(this) || Gpu.supportsHost()) {
             indexSetting(R.string.settings_advanced_graphics,
                     "advanced graphics gpu vulkan 高级 图形 显卡 渲染", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
+        }
+        if (Gpu.supportsHost()) {
+            indexSetting(R.string.settings_dynamic_passes,
+                    "dynamic rendering render pass mali black frames tiles gpu vulkan 动态渲染 黑框 黑块 显卡 "
+                            + searchTranslations(R.string.settings_dynamic_passes),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         }
 
         // CONTROLS
@@ -1488,19 +1496,27 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
-        if (Gpu.carriesBundledDriver(this)) {
-            List<Gpu.DriverMode> modes = Gpu.driverModes(this);
-            Gpu.DriverMode driver = Gpu.DriverMode.current(this);
-            if (!modes.contains(driver)) driver = Gpu.DriverMode.AUTO;
-            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+        // The driver rows where the package carries a bundled driver, as before; dynamic rendering
+        // where the GPU host can run (Gpu.supportsHost), off unless chosen (Gpu.dynamicPasses).
+        if (Gpu.carriesBundledDriver(this) || Gpu.supportsHost()) {
             LinearLayout gpu = group(getString(R.string.settings_advanced_graphics));
-            final Gpu.DriverMode shown = driver;
-            row(gpu, getString(R.string.settings_gpu_driver), getString(shown.label),
-                    v -> chooseDriverMode(shown));
-            if (Gpu.carriesTurnip(this))
-                ui.row(gpu, getString(R.string.settings_turnip_mode),
-                        getString(R.string.settings_turnip_detail, getString(mode.label)),
-                        R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            if (Gpu.carriesBundledDriver(this)) {
+                List<Gpu.DriverMode> modes = Gpu.driverModes(this);
+                Gpu.DriverMode driver = Gpu.DriverMode.current(this);
+                if (!modes.contains(driver)) driver = Gpu.DriverMode.AUTO;
+                Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+                final Gpu.DriverMode shown = driver;
+                row(gpu, getString(R.string.settings_gpu_driver), getString(shown.label),
+                        v -> chooseDriverMode(shown));
+                if (Gpu.carriesTurnip(this))
+                    ui.row(gpu, getString(R.string.settings_turnip_mode),
+                            getString(R.string.settings_turnip_detail, getString(mode.label)),
+                            R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
+            }
+            if (Gpu.supportsHost())
+                ui.switchRow(gpu, getString(R.string.settings_dynamic_passes),
+                        getString(R.string.settings_dynamic_passes_detail), Gpu.dynamicPasses(this),
+                        (button, checked) -> Gpu.chooseDynamicPasses(this, checked));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
     }

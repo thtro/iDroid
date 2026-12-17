@@ -266,6 +266,8 @@
     <string name="settings_turnip_ubwc_hint">啟用 UBWC 和標誌提示</string>
     <string name="settings_turnip_ubwc">啟用 UBWC</string>
     <string name="settings_turnip_sysmem">系統記憶體回退模式</string>
+    <string name="settings_dynamic_passes">動態算繪</string>
+    <string name="settings_dynamic_passes_detail">預設關閉。如果半透明圖層周圍出現黑框（例如 Galaxy Tab S11 / Mali-G925），可以嘗試開啟。通常會降低影格率；對本來就以這種方式算繪的 GPU 沒有影響。</string>
     <string name="settings_feedback">反饋問題</string>
     <string name="settings_feedback_detail">在 GitHub 上提交：問題報告、提問或建議</string>
     <string name="feedback_prefill">使用以下資訊開啟問題表單</string>

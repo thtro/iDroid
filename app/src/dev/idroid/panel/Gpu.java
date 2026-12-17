@@ -137,6 +137,25 @@ final class Gpu {
         }
     }
 
+    /**
+     * The user's choice that every render pass draws through dynamic rendering, not render pass
+     * objects (metal2vulkan's M2V_DYNAMIC_PASSES), on a GPU without the attachment feedback loop
+     * that offers the local read; elsewhere it changes nothing. Off unless chosen, on every
+     * device: it works around a Mali driver (Mali-G925 at r49p1 on a Galaxy Tab S11) whose render
+     * passes now and then lose what they load, which shows as black frames around translucent
+     * layers, and costs other devices speed. Whether that driver still needs it is for its next
+     * update to say. Takes effect at the next boot, like the other GPU options.
+     */
+    private static final String DYNAMIC_PASSES_PREF = "dynamic_passes";
+
+    static boolean dynamicPasses(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(DYNAMIC_PASSES_PREF, false);
+    }
+
+    static void chooseDynamicPasses(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(DYNAMIC_PASSES_PREF, on).apply();
+    }
+
     /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
     private static final String CPU_PREF = "cpu_rendering";
 
@@ -228,7 +247,7 @@ final class Gpu {
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, dynamicPasses(c));
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Probe probe = a.effectiveProbe(device, home, log, from);
@@ -325,7 +344,7 @@ final class Gpu {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, dynamicPasses(c));
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -612,8 +631,12 @@ final class Gpu {
         return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
     }
 
-    /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    /**
+     * The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under
+     * HOME. `dynamic`: every pass renders dynamically where the GPU can (dynamicPasses).
+     */
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, boolean dynamic)
+            throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -625,6 +648,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        if (dynamic) b.environment().put("M2V_DYNAMIC_PASSES", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
         return b.start();

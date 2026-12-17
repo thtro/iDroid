@@ -310,6 +310,8 @@
     <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
     <string name="settings_turnip_ubwc">UBWC On</string>
     <string name="settings_turnip_sysmem">Sysmem Fallback</string>
+    <string name="settings_dynamic_passes">Dynamic rendering</string>
+    <string name="settings_dynamic_passes_detail">Off by default. Try it if translucent layers show black frames, as on the Galaxy Tab S11 (Mali-G925). It usually lowers the frame rate, and changes nothing on GPUs that already render this way.</string>
     <string name="settings_performance">Performance overlay</string>
     <string name="settings_performance_detail">Delivered frame rate, screen refresh and guest target</string>
     <string name="settings_feedback">Report a problem</string>
