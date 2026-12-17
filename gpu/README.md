@@ -133,6 +133,20 @@ built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES
 `PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
 toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
+Settings → Display and graphics → Advanced graphics also offers **Dynamic rendering**, off
+by default on every device (`Gpu.dynamicPasses`). Turned on, the next host starts with
+`M2V_DYNAMIC_PASSES=1`: on a GPU without the attachment feedback loop that offers
+`VK_KHR_dynamic_rendering_local_read`, metal2vulkan renders every pass dynamically instead of
+through render pass objects, still reading colours in place through input attachments and
+keeping rasterization order (`floor::Capabilities::dynamic_inputs`); elsewhere it changes
+nothing. Qualcomm's proprietary driver keeps its render pass objects even with the option on:
+its dynamic local reads lose pixels as its one-subpass passes do, which is why its own inputs
+take two subpasses ([in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md)). It works around ARM's Mali-G925 driver at `driverVersion 0x0c401000` (r49p1) on a
+Galaxy Tab S11, whose render passes now and then load zeros, which shows as black frames
+around translucent layers (#3204). Another device with that driver showed no such frames and
+drew slower with the workaround, so nothing turns it on unasked; whether the tablet still
+needs it is for its next driver update to say.
+
 If the host fails to start, the guide checks the GPU again without a display.
 A successful check lets the user retry the boot. If every driver attempt reports
 missing capabilities the guide reports an unsupported GPU. A timeout, socket error

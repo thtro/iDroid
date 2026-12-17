@@ -1,0 +1,873 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: THT <584270+thtro@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:42:18 +0200
+Subject: [PATCH] Runtime: render every pass dynamically where the host asks
+ for it
+
+On ARM's proprietary driver at driverVersion 0x0c401000 (driverInfo
+v1.r49p1-03bet0, Mali-G925-Immortalis MC12, Galaxy Tab S11, Android 17),
+a core render pass that loads a colour attachment now and then reads
+zeros for the load. The texels no draw covers in the 32x32 tiles its
+draws touch are then stored as zeros: black frames around the lock
+screen's clock and password field, and around windows Core Animation
+redraws in part. On the lock screen 29 of 39,319 loading passes lost
+texels over four boots; dynamic renderings of the same passes lost none
+of 28,908 over three. A POCO X8 Pro Max with the same driver version
+showed no such frames, and its iOS guest drew at less than half the
+frame rate with an earlier form of this change, which also gave up
+rasterization order.
+
+So no device takes it unasked. A host that sets M2V_DYNAMIC_PASSES (the
+app's Dynamic rendering option) asks for it (floor::dynamic_passes,
+Queried::dynamic_passes), and a device without the feedback loop that
+lists VK_KHR_dynamic_rendering_local_read and reports its feature then
+renders every pass dynamically, reading its colours in place through
+input attachments by the local read (Capabilities::dynamic_inputs). The
+render pass objects stay and give a pass its form alone.
+
+Not on Qualcomm's proprietary driver, even where asked: there a
+single-scope rendering's input attachment read loses 99.98% of a second
+colour attachment's pixels through VK_KHR_dynamic_rendering_local_read as
+through a one-subpass render pass object (iDroid's
+docs/gpu/in-place-attachment-reads.md, a standalone repro on an Adreno
+840 at 0x8034a003), which is why its own inputs take two subpasses. A
+driver-bug row, DriverBug::DynamicLocalRead, open at every version, keeps
+its render pass objects.
+
+Rasterization order stays where the device has it: with
+dynamicRenderingLocalRead enabled a pipeline made for dynamic rendering
+may take RASTERIZATION_ORDER_ATTACHMENT_ACCESS
+(VUID-VkGraphicsPipelineCreateInfo-flags-06482 binds only without it),
+and the local read orders an input attachment read by that pipeline flag
+alone. A pipeline takes the flag as its form's subpass would
+(RenderCompiled::ordered), so a fetching draw that cannot be split (an
+open visibility query, a multisampled pass, a primitive-ID read) stays
+ordered within itself. Where the device flags every pipeline of an
+ordered subpass (Core::raster_order_all, Mali), so that the encoder
+records no in-pass barrier after a draw that reads nothing, a pipeline
+made for dynamic rendering takes the flag the same way.
+
+Tests: a_host_that_asks_renders_dynamically_with_the_local_read_and_keeps_raster_order
+(and not on the dynamic local read row); qualcomm_dynamic_local_read_bug_range;
+ordered_overlapping_fetches_under_a_visibility_query_see_both_writes,
+through a render pass object's ordered subpass and dynamically
+(DeviceOptions::dynamic_passes); the pipeline-library test names no
+render pass object where passes render dynamically; the layered and
+render-area tests expect a render pass object's warning and areas only
+where one renders. tests::one_path allows the one environment read, as
+it allows the small floor's.
+
+api_signatures.tsv records the three additions to the public surface,
+which break no consumer: floor::LOCAL_READ_EXTENSIONS (and its value),
+Capabilities::dynamic_inputs and DriverBug::DynamicLocalRead.
+
+RUNTIME_VERSION 2662 -> 2663: what a run submits changes where a host
+asks for it.
+
+Upstream-Status: Pending
+Signed-off-by: THT <584270+thtro@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 15 +++-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 16 ++++
+ crates/metal2vulkan-runtime/src/floor.rs      | 53 +++++++++++
+ crates/metal2vulkan-runtime/src/instance.rs   |  3 +-
+ crates/metal2vulkan-runtime/src/pass.rs       | 17 +++-
+ crates/metal2vulkan-runtime/src/render.rs     | 74 +++++++++-------
+ .../src/render_encoder.rs                     |  4 +-
+ .../src/tests/driver_bugs.rs                  | 25 ++++--
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 87 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 41 +++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  2 +
+ .../metal2vulkan-runtime/src/tests/layered.rs |  3 +-
+ .../metal2vulkan-runtime/src/tests/layouts.rs |  3 +-
+ .../src/tests/one_path.rs                     |  7 ++
+ .../src/tests/pipeline_libraries.rs           | 10 ++-
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  4 +
+ 17 files changed, 317 insertions(+), 49 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5b0bf96415df9f3d97f3c761776510e90288a19b..bc4886a929dc102a46ca88a9146fde773668c5de 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -314,6 +314,9 @@ pub(crate) struct Core {
+     /// lacks the feedback loop or because it exposes `raster_order` without coherent tile images.
+     /// This is the default. For a particular pass use [`Self::use_inputs`].
+     pub(crate) render_pass_inputs: bool,
++    /// Without the feedback loop, every pass renders dynamically and reads its colours in place by
++    /// the local read (`floor::Capabilities::dynamic_inputs`), not through render pass objects.
++    pub(crate) dynamic_inputs: bool,
+     /// `VK_EXT_attachment_feedback_loop_dynamic_state`'s command, where device creation enabled the
+     /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
+     /// enable through it where it changes (`crate::command::Building::loop_needed`).
+@@ -819,6 +822,12 @@ pub struct DeviceOptions {
+     /// The Vulkan device and every other answer are the same.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) without: &'static [&'static std::ffi::CStr],
++    /// For the device tests: the view of a host that asks every pass to render dynamically
++    /// (`M2V_DYNAMIC_PASSES`, `floor::Queried::dynamic_passes`), which a device without the
++    /// feedback loop that offers the local read then does (`floor::Capabilities::dynamic_inputs`).
++    /// False, the host's environment decides.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) dynamic_passes: bool,
+     /// For the device tests: the physical device's queue families as the device's making reads
+     /// them, in place of the device's own answers (a family that offers more queues); the floor's
+     /// check of the physical device, which chooses the family, reads the device's own. The Vulkan
+@@ -877,7 +886,8 @@ impl Device {
+         let capabilities = physical.check().map_err(Error::BelowFloor)?;
+         // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-        let capabilities = (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
++        let capabilities = (physical.check_without(options.without, options.dynamic_passes))
++            .map_err(Error::BelowFloor)?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let capabilities = match options.memory {
+             Some(view) => {
+@@ -1000,6 +1010,8 @@ impl Device {
+                 .push_next(&mut feedback_loop)
+                 .push_next(&mut feedback_loop_dynamic)
+                 .push_next(&mut local_read);
++        } else if capabilities.dynamic_inputs {
++            features = features.push_next(&mut local_read);
+         }
+         if capabilities.tile_image_color_read {
+             features = features.push_next(&mut tile_image);
+@@ -1394,6 +1406,7 @@ impl Device {
+             secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
+                 .contains(&floor::DriverBug::SecondaryInDynamicRendering),
+             unified_layouts: capabilities.unified_layouts,
++            dynamic_inputs: capabilities.dynamic_inputs,
+             raster_order: capabilities.raster_order,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 04da9702e8dddc51aa5a3e30c8faff33a1ea324c..fd78b26ccd76e4194fd58567ef060718794811d6 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -199,6 +199,22 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
+     },
++    // Qualcomm's proprietary driver (Adreno 840, driverVersion 0x8034a003, Vulkan 1.4.295): a
++    // single-scope rendering that reads a colour attachment through an input attachment, after
++    // two draws past about 256 vertices into two colour attachments, reads uninitialised tile
++    // memory for 99.98% of the second attachment's covered pixels. A standalone program against
++    // the system's libvulkan.so showed 61,491 to 61,494 of 61,504 wrong with
++    // `VK_KHR_dynamic_rendering_local_read` as with a one-subpass render pass object, and none
++    // with an empty subpass before the own inputs one, the form the runtime takes on this driver
++    // (`Core::adreno_two_subpasses`). So no pass there renders dynamically
++    // (`floor::Capabilities::dynamic_inputs`), even where the host asks for it. No fixed driver
++    // is known, so the range stays open.
++    DriverBug {
++        bug: DriverBug::DynamicLocalRead,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0..,
++        repro: "https://github.com/tiann/iDroid/blob/main/docs/gpu/in-place-attachment-reads.md",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ed86afb5297540d1280045376b0d6de979d6a4f1..76e5eec2ad712a0f1504224ed6e654ebf07540f0 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -172,6 +172,11 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
+     ash::khr::dynamic_rendering_local_read::NAME,
+ ];
+ 
++/// The device extension through which a dynamic rendering reads its colours in place through input
++/// attachments: enabled by itself, with its feature, where [`Capabilities::dynamic_inputs`] holds,
++/// and as one of [`ATTACHMENT_READ_EXTENSIONS`] with the feedback loop.
++pub const LOCAL_READ_EXTENSIONS: &[&CStr] = &[ash::khr::dynamic_rendering_local_read::NAME];
++
+ /// The device extension of a colour attachment's tile image (`VK_EXT_shader_tile_image`), through
+ /// which a fragment function's `[[color(n)]]` read (Metal's programmable blending) reads the
+ /// attachment at its own pixel, coherent, in rasterization order, as Metal orders it, with no
+@@ -1018,6 +1023,15 @@ pub(crate) fn small() -> bool {
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+ }
+ 
++/// Whether the host asks every pass to render dynamically (`M2V_DYNAMIC_PASSES` set in its
++/// environment, any value), which a device without the feedback loop then does where it offers the
++/// local read ([`Capabilities::dynamic_inputs`]). Off unless asked: on Mali it costs the passes
++/// some of their speed, and only one driver has been seen to need it.
++pub(crate) fn dynamic_passes() -> bool {
++    static DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *DYNAMIC.get_or_init(|| std::env::var_os("M2V_DYNAMIC_PASSES").is_some())
++}
++
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+@@ -1325,6 +1339,9 @@ pub(crate) struct Queried {
+     /// The driver bugs of the driver-bug table's rows that apply to the device's driver
+     /// (`driver_bugs::applying`).
+     pub(crate) driver_bugs: Vec<DriverBug>,
++    /// The host asks every pass to render dynamically where the device can
++    /// ([`Capabilities::dynamic_inputs`]): [`dynamic_passes`] at the query.
++    pub(crate) dynamic_passes: bool,
+ }
+ 
+ /// No Metal counterpart: a driver bug the runtime works around on the drivers that have it, a row
+@@ -1371,6 +1388,11 @@ pub enum DriverBug {
+     /// A secondary command buffer that inherits a dynamic rendering leaves the driver's state
+     /// broken. Such passes record inline on the primary, with their ordinary stores.
+     SecondaryInDynamicRendering,
++    /// A single-scope rendering's input attachment read of a colour attachment after enough
++    /// draws reads uninitialised tile memory, through `VK_KHR_dynamic_rendering_local_read` as
++    /// through a one-subpass render pass object: no pass renders dynamically there
++    /// ([`Capabilities::dynamic_inputs`]), whatever the host asks.
++    DynamicLocalRead,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+@@ -1562,6 +1584,21 @@ pub struct Capabilities {
+     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+     /// content's `VkPipeline`s is made whole.
+     pub pipeline_libraries: bool,
++    /// The host asked for it (`M2V_DYNAMIC_PASSES` set in its environment,
++    /// [`Queried::dynamic_passes`]), [`render_pass_inputs`](Self::render_pass_inputs) holds
++    /// without the feedback loop, and the device lists [`LOCAL_READ_EXTENSIONS`] and reports
++    /// `dynamicRenderingLocalRead`, and its driver is not one of [`DriverBug::DynamicLocalRead`]
++    /// (Qualcomm's, whose own inputs need two subpasses), which device creation then enables: every pass renders
++    /// dynamically, and reads its colours in place through input attachments by the local read,
++    /// in place of a render pass object's subpass, whose object gives the pass its form alone.
++    /// No device takes it unasked. It is a way around a driver whose render pass objects lose a
++    /// colour attachment's load now and then (ARM's Mali-G925 at `driverVersion 0x0c401000` on a
++    /// Galaxy Tab S11, black frames around translucent layers), offered as an option until a
++    /// driver update says whether it is still needed. [`raster_order`](Self::raster_order) is
++    /// unchanged by it: with the local read enabled, a pipeline made for dynamic rendering takes
++    /// the rasterization-order blend flag (`VUID-VkGraphicsPipelineCreateInfo-flags-06482` binds
++    /// only without `dynamicRenderingLocalRead`).
++    pub dynamic_inputs: bool,
+     /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
+     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
+@@ -1648,6 +1685,7 @@ impl std::fmt::Debug for Capabilities {
+             .field("feedback_loop", &self.feedback_loop)
+             .field("unified_layouts", &self.unified_layouts)
+             .field("pipeline_libraries", &self.pipeline_libraries)
++            .field("dynamic_inputs", &self.dynamic_inputs)
+             .field("raster_order", &self.raster_order)
+             .field("driver_bugs", &self.driver_bugs)
+             .field("extensions", &self.extensions)
+@@ -1708,10 +1746,12 @@ pub(crate) unsafe fn check_without(
+     instance: &ash::Instance,
+     physical: vk::PhysicalDevice,
+     without: &[&CStr],
++    dynamic_passes: bool,
+ ) -> Result<Capabilities, BelowFloor> {
+     // SAFETY: the caller's contract.
+     let mut queried = unsafe { query(entry, instance, physical) };
+     (queried.extensions).retain(|name| !without.contains(&name.as_c_str()));
++    queried.dynamic_passes |= dynamic_passes;
+     decide(&queried)
+ }
+ 
+@@ -1744,6 +1784,7 @@ unsafe fn query(
+             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+             pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+             driver_bugs: Vec::new(),
++            dynamic_passes: dynamic_passes(),
+         };
+         if version < VERSION {
+             return queried;
+@@ -2113,6 +2154,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    // Only where the host asks for it (`M2V_DYNAMIC_PASSES`), on a device that would otherwise
++    // render every pass through render pass objects.
++    let dynamic_inputs = device.dynamic_passes
++        && !feedback_loop
++        && !(device.driver_bugs).contains(&DriverBug::DynamicLocalRead)
++        && LOCAL_READ_EXTENSIONS.iter().all(|&name| listed(name))
++        && reported.local_read.dynamic_rendering_local_read == vk::TRUE;
++    if dynamic_inputs {
++        features.local_read.dynamic_rendering_local_read = vk::TRUE;
++    }
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+@@ -2188,6 +2239,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         tile_image_color_read,
+         unified_layouts,
+         pipeline_libraries,
++        dynamic_inputs,
+         raster_order,
+         driver_bugs: device.driver_bugs.clone(),
+         features,
+@@ -2199,6 +2251,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     .filter(|&&extension| listed(extension)),
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
++            .chain(LOCAL_READ_EXTENSIONS.iter().filter(|_| dynamic_inputs))
+             .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index fa2fdd32124a55c139a8365147db87c56dff33bb..708b3d11d764e8534f54c32bcd8a279f551a3678 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -331,10 +331,11 @@ impl PhysicalDevice {
+     pub(crate) fn check_without(
+         &self,
+         without: &[&CStr],
++        dynamic_passes: bool,
+     ) -> Result<floor::Capabilities, floor::BelowFloor> {
+         let (entry, instance) = self.instance.raw();
+         // SAFETY: as `check`.
+-        unsafe { floor::check_without(entry, instance, self.raw, without) }
++        unsafe { floor::check_without(entry, instance, self.raw, without, dynamic_passes) }
+     }
+ 
+     /// The instance that listed it.
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 44e1ba4bc2fe1b9bdf2c70974adc8de0215ac1b0..b85bb059cc10749090666b62eba3a2bff7ae73c2 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1199,6 +1199,9 @@ pub(crate) struct Pass {
+     /// the pass; `None` on a device with the loop, where the pass is a dynamic
+     /// rendering.
+     pub(crate) objects: Option<crate::render_pass::Begun>,
++    /// The pass renders dynamically though it holds [`objects`](Self::objects), which then give its
++    /// form alone (`Core::dynamic_inputs`).
++    pub(crate) dynamic: bool,
+     /// Discardable `Memoryless` attachments whose final store may be omitted when uninterrupted.
+     pub(crate) discard: DiscardMask,
+ }
+@@ -1294,6 +1297,11 @@ impl Pass {
+             .chain(resolves.filter(|r| r.moves()).map(|r| &r.texture))
+     }
+ 
++    /// The render pass objects the pass renders through; `None` where it renders dynamically.
++    pub(crate) fn render_pass(&self) -> Option<&crate::render_pass::Begun> {
++        self.objects.as_ref().filter(|_| !self.dynamic)
++    }
++
+     /// Records `vkCmdBeginRendering` of the pass into `command`; `resumed`, again after the
+     /// encoder ended it early, loading what it stored.
+     ///
+@@ -1307,7 +1315,7 @@ impl Pass {
+         command: vk::CommandBuffer,
+         resumed: bool,
+     ) {
+-        if let Some(objects) = &self.objects {
++        if let Some(objects) = self.render_pass() {
+             // SAFETY: as the caller states.
+             unsafe { objects.begin(device, command, self, resumed) };
+             return;
+@@ -1356,7 +1364,7 @@ impl Pass {
+         device: &ash::Device,
+         command: vk::CommandBuffer,
+     ) -> DiscardMask {
+-        if let Some(objects) = &self.objects {
++        if let Some(objects) = self.render_pass() {
+             // SAFETY: as the caller states.
+             return unsafe { objects.begin_inline_discard(device, command, self) };
+         }
+@@ -1386,7 +1394,7 @@ impl Pass {
+         command: vk::CommandBuffer,
+         final_store: bool,
+     ) -> DiscardMask {
+-        if let Some(objects) = &self.objects {
++        if let Some(objects) = self.render_pass() {
+             // SAFETY: as the caller states.
+             return unsafe { objects.begin_secondary(device, command, self, final_store) };
+         }
+@@ -1511,7 +1519,7 @@ impl Pass {
+     ///
+     /// `command` is inside the pass's rendering, which [`begin`](Self::begin) began.
+     pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
+-        match self.objects {
++        match self.render_pass() {
+             // SAFETY: as the caller states.
+             Some(_) => unsafe {
+                 device.cmd_end_render_pass2(command, &vk::SubpassEndInfo::default())
+@@ -1961,6 +1969,7 @@ impl Pass {
+             boxes_draws,
+             positions: None,
+             objects: None,
++            dynamic: core.dynamic_inputs,
+             discard: DiscardMask::EMPTY,
+         };
+         let colors = pass.colors.iter().flatten();
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..0e197fe8d3de69fff231275601e50d7c01de71ea 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3626,7 +3626,7 @@ impl RenderCompiled {
+             inputs,
+             linked: true,
+             pass: info.render_pass,
+-            ordered: self.form(inputs).0.is_some_and(|pass| pass.ordered),
++            ordered: self.ordered(inputs),
+             ordered_blend: false,
+         });
+         let began = host_time();
+@@ -3641,16 +3641,32 @@ impl RenderCompiled {
+         Ok(pipeline)
+     }
+ 
+-    /// The render pass object a `VkPipeline` of the own inputs form (`inputs`) or of the no inputs
+-    /// form is made against, `None` for dynamic rendering, and whether its layout reads input
+-    /// attachments.
+-    fn form(&self, inputs: bool) -> (Option<&Arc<crate::render_pass::Object>>, bool) {
++    /// The render pass object of the own inputs form (`inputs`) or of the no inputs form, `None`
++    /// on a device that renders through none, and whether its layout reads input attachments.
++    /// Where every pass renders dynamically (`Core::dynamic_inputs`) the object gives the form
++    /// alone: its subpass's order, and no `VkPipeline` is made against it ([`form`](Self::form)).
++    fn object(&self, inputs: bool) -> (Option<&Arc<crate::render_pass::Object>>, bool) {
+         match (&self.bare, inputs) {
+             (Some(bare), false) => (Some(&bare.pass), false),
+             _ => (self.pass.as_ref(), self.draws.inputs),
+         }
+     }
+ 
++    /// The render pass object a `VkPipeline` of the own inputs form (`inputs`) or of the no inputs
++    /// form is made against, `None` for dynamic rendering, and whether its layout reads input
++    /// attachments.
++    fn form(&self, inputs: bool) -> (Option<&Arc<crate::render_pass::Object>>, bool) {
++        let (pass, reads_inputs) = self.object(inputs);
++        (pass.filter(|_| !self.core.dynamic_inputs), reads_inputs)
++    }
++
++    /// Whether the form's (`inputs`) subpass orders input attachment reads within a draw
++    /// (`render_pass::Object::ordered`), where a pass renders through it and where it renders
++    /// dynamically with the local read alike.
++    fn ordered(&self, inputs: bool) -> bool {
++        self.object(inputs).0.is_some_and(|pass| pass.ordered)
++    }
++
+     /// The pipeline layout of a `VkPipeline` of the form (`inputs`).
+     fn layout(&self, inputs: bool) -> vk::PipelineLayout {
+         let (_, reads_inputs) = self.form(inputs);
+@@ -3814,32 +3830,32 @@ impl RenderCompiled {
+             .depth_attachment_format(fixed.depth)
+             .stencil_attachment_format(fixed.stencil);
+         let mut info = vk::GraphicsPipelineCreateInfo::default();
++        // A pipeline that reads input attachments, in a subpass that orders their reads within a
++        // draw (`render_pass::Object::ordered`), takes the blend flag that orders its reads after
++        // the colour writes of every earlier fragment at its pixel, its own draw's included. Any
++        // other takes none, in an ordered subpass too: the flag needs the subpass's flag
++        // (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`) and the feature
++        // (`VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`),
++        // but the subpass's flag needs no pipeline's (the subpass "supports pipelines created with"
++        // it); and the second scope of the flag's dependency is the input attachment reads of its
++        // own pipeline's fragments, so a pipeline that reads none gains nothing by it. Made for
++        // dynamic rendering where every pass renders so (`Core::dynamic_inputs`), it takes the flag
++        // as its form's subpass would: that needs no render pass object where
++        // `dynamicRenderingLocalRead` is enabled (`VUID-VkGraphicsPipelineCreateInfo-flags-06482`),
++        // and the local read orders an input attachment read by its pipeline's flag alone. Where
++        // the device asks for it on every pipeline of an ordered subpass (`Core::raster_order_all`,
++        // Mali), the encoder records no in-pass barrier after a draw that reads nothing.
++        let (pass, reads_inputs) = self.form(inputs);
++        let ordered = self.ordered(inputs);
++        if ordered && (reads_inputs || self.core.raster_order_all) {
++            blend = blend.flags(
++                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++            );
++        }
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+-        let (pass, reads_inputs) = self.form(inputs);
+         info = match pass {
+-            Some(pass) => {
+-                // A pipeline that reads input attachments, in a subpass that orders their reads
+-                // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
+-                // its reads after the colour writes of every earlier fragment at its pixel, its own
+-                // draw's included. Any other takes none, in an ordered subpass too: the flag needs
+-                // the subpass's flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`), the
+-                // feature
+-                // (`VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`)
+-                // and a render pass object (`VUID-VkGraphicsPipelineCreateInfo-flags-06482`), but
+-                // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+-                // with" it); and the second scope of the flag's dependency is the input attachment
+-                // reads of its own pipeline's fragments, so a pipeline that reads none gains
+-                // nothing by it. Where the device asks for it on every pipeline of an ordered
+-                // subpass (`Core::raster_order_all`, Mali), the encoder records no in-pass barrier
+-                // after a draw that reads nothing.
+-                if pass.ordered && (reads_inputs || self.core.raster_order_all) {
+-                    blend = blend.flags(
+-                        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+-                    );
+-                }
+-                info.render_pass(pass.handle()).subpass(pass.subpass())
+-            }
++            Some(pass) => info.render_pass(pass.handle()).subpass(pass.subpass()),
+             None => info.push_next(&mut rendering),
+         };
+         let mut info = info
+@@ -3867,7 +3883,7 @@ impl RenderCompiled {
+             inputs,
+             linked: false,
+             pass: info.render_pass,
+-            ordered: pass.is_some_and(|pass| pass.ordered),
++            ordered,
+             ordered_blend: (blend.flags).contains(
+                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+             ),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 70d77d921ca089d166d2bdd1d6d40f9d67514a3a..f23fd73744cf86eb5ccbb918fa97b58bffebf140 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6861,12 +6861,12 @@ impl RenderCommandEncoder {
+                 .building
+                 .as_mut()
+                 .expect("an encoder holds its command buffer's recording until it ends");
+-            if let Some(objects) = &self.pass.objects {
++            if let Some(objects) = self.pass.render_pass() {
+                 objects
+                     .inheritance()
+                     .and_then(|inheritance| building.secondary(&inheritance))
+             } else if self.core.secondary_in_dynamic_rendering
+-                && !self.core.use_inputs(self.pass.samples.as_raw())
++                && (!self.core.use_inputs(self.pass.samples.as_raw()) || self.pass.dynamic)
+             {
+                 let mut rendering = self.pass.inheritance_rendering();
+                 let inheritance =
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 4ef4bb5ca0e7ad9b23b5b2682f8da9bf408e8d5c..3dee9d0114a3c08c0bbb58ed20c2bac814f74206 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -63,6 +63,7 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
+         }
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
++        vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::DynamicLocalRead],
+         _ => &[],
+     }
+ }
+@@ -193,9 +194,9 @@ fn mali_optimal_color_afbc_bug_range() {
+         );
+     }
+     assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
+-    assert_eq!(
+-        applying_to(vk::DriverId::QUALCOMM_PROPRIETARY, 0x0c40_1000, b""),
+-        Vec::<DriverBug>::new()
++    assert!(
++        !applying_to(vk::DriverId::QUALCOMM_PROPRIETARY, 0x0c40_1000, b"")
++            .contains(&DriverBug::OptimalColorAfbc)
+     );
+ }
+ 
+@@ -296,10 +297,24 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     );
+ }
+ 
++/// The dynamic local read row applies to every version of Qualcomm's proprietary driver, the one
++/// whose own inputs take two subpasses, and to no other driver.
++#[test]
++fn qualcomm_dynamic_local_read_bug_range() {
++    let bug = DriverBug::DynamicLocalRead;
++    let qualcomm = vk::DriverId::QUALCOMM_PROPRIETARY;
++    assert!(applying_to(qualcomm, 0, b"").contains(&bug));
++    assert!(applying_to(qualcomm, 0x8034_a003, b"").contains(&bug));
++    assert!(applying_to(qualcomm, u32::MAX, b"").contains(&bug));
++    for other in [vk::DriverId::ARM_PROPRIETARY, vk::DriverId::MESA_TURNIP] {
++        assert!(!applying_to(other, 0x8034_a003, b"").contains(&bug));
++    }
++}
++
+ /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
+ /// graphics pipeline libraries on AMD's XGL drivers, the linear plane pitch row on RADV,
+-/// the AFBC row on PanVK, both Mali workarounds on affected r49p1 builds, and both PowerVR rows on
+-/// build 6967606.
++/// the AFBC row on PanVK, the dynamic local read row on Qualcomm's proprietary driver, both Mali
++/// workarounds on affected r49p1 builds, and both PowerVR rows on build 6967606.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ #[test]
+ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 89f20f90178b8c23331b2fbbdc884200687af252..a4b847d5952428c7d1212beec340ee6767c24e0d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -577,6 +577,93 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Where rasterization order holds, one draw of two fully overlapping triangles that fetch in
++    /// place and count, under an open visibility query, which keeps the draw whole: the second
++    /// triangle reads what the first wrote, both through a render pass object's ordered subpass and
++    /// where every pass renders dynamically (`DeviceOptions::dynamic_passes`), whose pipelines take
++    /// the rasterization-order flag with the local read.
++    #[test]
++    fn ordered_overlapping_fetches_under_a_visibility_query_see_both_writes() {
++        let Some(d) = fetching(
++            "exf_fetch_count",
++            "exf_fetch_count",
++            PixelFormat::RGBA32Uint,
++        ) else {
++            return;
++        };
++        // The loop's own two extensions, the local read kept: the view of a device without the
++        // loop that offers the local read.
++        const LOOP_ALONE: &[&std::ffi::CStr] = &[
++            ash::ext::attachment_feedback_loop_layout::NAME,
++            ash::ext::attachment_feedback_loop_dynamic_state::NAME,
++        ];
++        for (dynamic, label) in [
++            (false, Label::FetchOverlappingOrdered),
++            (true, Label::FetchOverlappingOrderedDynamic),
++        ] {
++            let options = || DeviceOptions {
++                without: if dynamic {
++                    LOOP_ALONE
++                } else {
++                    ATTACHMENT_READ_EXTENSIONS
++                },
++                dynamic_passes: dynamic,
++                ..DeviceOptions::default()
++            };
++            each_device_with(label, options, |name, _, device| {
++                let core = device.core();
++                if !core.raster_order || core.dynamic_inputs != dynamic {
++                    return;
++                }
++                device
++                    .grant_indices(IndexClass::Texture, 4096, 1)
++                    .expect("a texture index");
++                let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
++                if !color.takes_input() {
++                    return;
++                }
++                let state = state(name, &device, &d);
++                let queue = device.new_command_queue(4).expect("a queue");
++                let clear = ClearColor {
++                    red: 0.0,
++                    green: 0.0,
++                    blue: 0.0,
++                    alpha: 1.0,
++                };
++                let mut buffers = Buffers::new(&device);
++                let visibility = buffers.of(&device, &[0; 8]);
++                let (drew, counted) = pass_with_triangles(
++                    (name, &device, &queue),
++                    &state,
++                    (&color, [0, 0]),
++                    clear,
++                    1,
++                    (2, 1, Some(&visibility)),
++                );
++                drew.expect("one draw with two fully overlapping triangles under a query");
++                assert_eq!(counted.copies, 0, "{name}: no shadow copies");
++                // One triangle maps lane k's n to 3n + k; the second reads the first's.
++                let texel: Vec<u8> = [4u32, 8, 12, 25]
++                    .into_iter()
++                    .flat_map(u32::to_le_bytes)
++                    .collect();
++                assert_eq!(
++                    read(&color, 16),
++                    texel.repeat((SIDE * SIDE) as usize),
++                    "{name}: dynamic {dynamic}: the second triangle sees the first's write"
++                );
++                let contents = visibility.contents().expect("shared visibility result");
++                // SAFETY: the buffer holds eight bytes and the render commands finished in `run`.
++                let samples = unsafe { contents.as_ptr().cast::<u64>().read_unaligned() };
++                assert_eq!(u64::from_le(samples), u64::from(2 * SIDE * SIDE), "{name}");
++                println!(
++                    "ordered_overlapping_fetch: {name}: dynamic {dynamic}: both triangles' writes \
++                     seen under the query"
++                );
++            });
++        }
++    }
++
+     /// Two instances of one fetching draw over the same pixels, as Core Animation fills a path's
+     /// coverage: without rasterization order each instance is a draw of its own, so the second
+     /// reads what the first wrote, and with two triangles an instance, each of those too. The
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 47c20c3041701ebdeaa297377306759fddd5455a..d370cc496e64c4365d8eadbca1ac1a24d9b081ae 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -159,6 +159,7 @@ pub(super) fn at_the_floor() -> Queried {
+         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+         pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+         driver_bugs: Vec::new(),
++        dynamic_passes: false,
+     }
+ }
+ 
+@@ -3044,6 +3045,46 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
+     assert!(chosen(&device).is_empty());
+ }
+ 
++/// A host that asks every pass to render dynamically (`M2V_DYNAMIC_PASSES`) gets it on a device
++/// without the feedback loop that offers the local read, which device creation then enables, and
++/// keeps rasterization order there: a pipeline for dynamic rendering takes its flag where the
++/// local read is enabled. A host that does not ask, a driver whose local reads lose their colours
++/// (`DriverBug::DynamicLocalRead`), and a device that lacks the extension or its feature, keeps
++/// the render pass objects.
++#[test]
++fn a_host_that_asks_renders_dynamically_with_the_local_read_and_keeps_raster_order() {
++    let name = ash::khr::dynamic_rendering_local_read::NAME;
++    let order = ash::ext::rasterization_order_attachment_access::NAME;
++    let mut device = at_the_floor();
++    device.extensions.push(order.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    let check = |device: &Queried, dynamic: bool| {
++        let caps = decide(device).unwrap_or_else(|below| panic!("{below}"));
++        assert!(!caps.feedback_loop);
++        assert_eq!([caps.dynamic_inputs, caps.raster_order], [dynamic, true]);
++        assert_eq!(caps.extensions.contains(&name), dynamic);
++        assert!(caps.extensions.contains(&order));
++        let local_read = caps.features.local_read.dynamic_rendering_local_read;
++        assert_eq!(local_read == vk::TRUE, dynamic);
++    };
++    device.extensions.push(name.to_owned());
++    device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
++    check(&device, false);
++    device.dynamic_passes = true;
++    check(&device, true);
++    device.driver_bugs.push(DriverBug::DynamicLocalRead);
++    check(&device, false);
++    device.driver_bugs.clear();
++    device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
++    check(&device, false);
++    device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
++    device.extensions.pop();
++    check(&device, false);
++}
++
+ /// Only a device using render pass objects can order input attachments. Even one reporting
+ /// all three aspects enables just colour, and the translator sees precisely that choice.
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 4e9bce825fac65fc04ab30d0906fe53394e2d5fc..d8213eccb3e37edc2dadf5c9fa5734556905b547 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -513,6 +513,8 @@ labels! {
+     FetchNativeAdd = "fetch_native_add",
+     FetchOverlapping = "overlapping_fetch",
+     FetchOverlappingInstances = "overlapping_instances_fetch",
++    FetchOverlappingOrdered = "ordered_overlapping_fetch",
++    FetchOverlappingOrderedDynamic = "ordered_overlapping_fetch_dynamic",
+     FetchInstancedStrip = "instanced_strip_fetch",
+     FetchWholeStrip = "whole_strip_fetch",
+     FetchScissors = "fetch_scissors",
+diff --git a/crates/metal2vulkan-runtime/src/tests/layered.rs b/crates/metal2vulkan-runtime/src/tests/layered.rs
+index d36e4c8b802e7ac3bf70c40dad8deeac2c3ff2fa..94dfa4cdb95b465d500b9b79b9088a65945b8960 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layered.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layered.rs
+@@ -386,7 +386,8 @@ mod on_device {
+         let mut warned = 0;
+         on_each_device(Label::Layered, &instance, |name, _, device| {
+             let core = device.core();
+-            if core.render_pass_inputs {
++            // A pass that renders dynamically (`Core::dynamic_inputs`) has no framebuffer.
++            if core.render_pass_inputs && !core.dynamic_inputs {
+                 warned += (PASSES.iter()).filter(|pass| pass.length <= 1).count();
+             }
+             let enabled = &core.translator.profile().enabled().features;
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index 21e2a72951529ed0187758ad5060d2429f37a9b6..39f12bdc7a4f261c1d4d80e72584bfa09dfb669f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2806,7 +2806,8 @@ mod on_device {
+         pipeline.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+         let _recording = Recording::start();
+         each_device(Label::RenderAreaScratch, |name, _, device| {
+-            if !device.core().render_pass_inputs {
++            // The areas of render pass objects' begins: none where every pass renders dynamically.
++            if !device.core().render_pass_inputs || device.core().dynamic_inputs {
+                 return;
+             }
+             let handle = device.core().device.handle();
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..bf605104eca3b315c31021337689da10df71a54c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -89,6 +89,13 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/floor.rs",
+         "*SMALL.get_or_init(|| std::env::var_os(\"M2V_SMALL_FLOOR\").is_some())",
+     ),
++    // Dynamic passes (floor.rs, `dynamic_passes`): what the host asks for where its user chose it,
++    // off unless chosen. It names no device: whether a device can render its passes dynamically is
++    // decided by Vulkan's queries (no feedback loop, the local read and its feature).
++    (
++        "metal2vulkan-runtime/src/floor.rs",
++        "*DYNAMIC.get_or_init(|| std::env::var_os(\"M2V_DYNAMIC_PASSES\").is_some())",
++    ),
+     // Diagnostics only: samples GPU timestamps without choosing a rendering path.
+     (
+         "metal2vulkan-runtime/src/pass_trace.rs",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+index 6367ba89ff98a1edf75419ace4898f75a31413c8..09e6a89b1cd721e354add2d910a2dd1ace26a846 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+@@ -323,9 +323,9 @@ mod on_device {
+     /// The render pass object each `vkCreateGraphicsPipelines` call's create info names
+     /// (`RenderCompiled::passes`), of a state of `own` on `device` with its triangle and line
+     /// classes made: with render pass inputs every call of a form, a library's, a link's or a whole
+-    /// pipeline's, names that form's one render pass object. With dynamic rendering every call
+-    /// names none. A device with graphics pipeline libraries
+-    /// links the two classes' pipelines of each form.
++    /// pipeline's, names that form's one render pass object. With dynamic rendering, or where every
++    /// pass renders dynamically (`Core::dynamic_inputs`), every call names none. A device with
++    /// graphics pipeline libraries links the two classes' pipelines of each form.
+     fn names(name: &str, device: &Device, own: &RenderPipelineDescriptor) {
+         let state = state(name, device, own);
+         let compiled = &*state.inner.compiled;
+@@ -343,7 +343,9 @@ mod on_device {
+             false => 0,
+         };
+         assert_eq!(links, want, "{name}: the links of {passes:?}");
+-        let dynamic = !device.core().render_pass_inputs;
++        // Dynamic rendering, or every pass rendering dynamically (`Core::dynamic_inputs`), whose
++        // render pass objects give the forms alone.
++        let dynamic = !device.core().render_pass_inputs || device.core().dynamic_inputs;
+         for inputs in [true, false] {
+             let form: Vec<_> = (passes.iter())
+                 .filter(|call| call.inputs == inputs)
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 95e589d2ceb6376868b340d848ea1ede6e849fa8..198ee393f2faedb231b40f9f58544284023f9b7d 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 641;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2662;
++pub const RUNTIME_VERSION: u32 = 2663;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 45d8c8f3f87f733200c87fe3501316188eaa69aa..a21e78bddf0bc8e7e28ac5fba699df92f17f3ba5 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -422,6 +422,7 @@ const	metal2vulkan-runtime::floor::BUFFER_USAGE	pub const BUFFER_USAGE: vk::Buff
+ const	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	pub const DEVICE_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	pub const INDIRECT_COMMANDS: &[&CStr]
+ const	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	pub const INSTANCE_EXTENSIONS: &[&CStr]
++const	metal2vulkan-runtime::floor::LOCAL_READ_EXTENSIONS	pub const LOCAL_READ_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::MAINTENANCE8	pub const MAINTENANCE8: &CStr
+ const	metal2vulkan-runtime::floor::MESH_EXTENSIONS	pub const MESH_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	pub const OPTIONAL_EXTENSIONS: &[&CStr]
+@@ -506,6 +507,7 @@ const-value	metal2vulkan-runtime::floor::BUFFER_USAGE	vk::BufferUsageFlags::from
+ const-value	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	&[ash::khr::swapchain::NAME, ash::ext::line_rasterization::NAME]
+ const-value	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	&[crate::dgc::NAME, ash::khr::maintenance5::NAME]
+ const-value	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	&[ash::khr::surface::NAME]
++const-value	metal2vulkan-runtime::floor::LOCAL_READ_EXTENSIONS	&[ash::khr::dynamic_rendering_local_read::NAME]
+ const-value	metal2vulkan-runtime::floor::MAINTENANCE8	c"VK_KHR_maintenance8"
+ const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader::NAME]
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::ext::robustness2::NAME, ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::khr::external_fence_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::khr::external_semaphore_fd::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
+@@ -2183,6 +2185,7 @@ field	metal2vulkan-runtime::floor::Capabilities.attachment_reads	pub attachment_
+ field	metal2vulkan-runtime::floor::Capabilities.buffer_int64_atomics	pub buffer_int64_atomics: bool
+ field	metal2vulkan-runtime::floor::Capabilities.constant_views	pub constant_views: bool
+ field	metal2vulkan-runtime::floor::Capabilities.driver_bugs	pub driver_bugs: Vec<DriverBug>
++field	metal2vulkan-runtime::floor::Capabilities.dynamic_inputs	pub dynamic_inputs: bool
+ field	metal2vulkan-runtime::floor::Capabilities.extensions	pub extensions: Vec<&'static CStr>
+ field	metal2vulkan-runtime::floor::Capabilities.features	pub features: Features
+ field	metal2vulkan-runtime::floor::Capabilities.feedback_loop	pub feedback_loop: bool
+@@ -9381,6 +9384,7 @@ variant	metal2vulkan-runtime::YCbCrRange::Full	Full
+ variant	metal2vulkan-runtime::YCbCrRange::Video	Video
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
++variant	metal2vulkan-runtime::floor::DriverBug::DynamicLocalRead	DynamicLocalRead
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc

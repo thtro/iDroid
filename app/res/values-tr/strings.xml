@@ -314,6 +314,8 @@
     <string name="settings_turnip_ubwc_hint">UBWC açık + bayrak ipucu</string>
     <string name="settings_turnip_ubwc">UBWC açık</string>
     <string name="settings_turnip_sysmem">Sistem belleği yedeği</string>
+    <string name="settings_dynamic_passes">Dinamik işleme</string>
+    <string name="settings_dynamic_passes_detail">Varsayılan olarak kapalıdır. Yarı saydam katmanların çevresinde siyah çerçeveler görünüyorsa deneyin (Galaxy Tab S11 / Mali-G925 gibi). Genellikle kare hızını düşürür; zaten bu şekilde işleyen GPU\'larda hiçbir şeyi değiştirmez.</string>
     <string name="settings_performance">Performans katmanı</string>
     <string name="settings_performance_detail">Teslim edilen kare hızı, ekran yenileme hızı ve konuk hedefi</string>
     <string name="settings_feedback">Sorun bildir</string>
