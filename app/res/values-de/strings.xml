@@ -314,7 +314,7 @@
     <string name="settings_turnip_ubwc">UBWC an</string>
     <string name="settings_turnip_sysmem">Sysmem-Fallback</string>
     <string name="settings_dynamic_passes">Dynamisches Rendering</string>
-    <string name="settings_dynamic_passes_detail">Standardmäßig aus. Probieren Sie es aus, wenn durchscheinende Ebenen schwarze Rahmen zeigen, wie auf dem Galaxy Tab S11 (Mali-G925). Es senkt meist die Bildrate und ändert nichts auf GPUs, die bereits so rendern.</string>
+    <string name="settings_dynamic_passes_detail">Standardmäßig aus. Probieren Sie es aus, wenn durchscheinende Ebenen schwarze Rahmen zeigen, wie auf dem Galaxy Tab S11 (Mali-G925). Je nach GPU kann es die Bildrate erhöhen oder senken, und es ändert nichts auf GPUs, die bereits so rendern.</string>
     <string name="settings_performance">Leistungs-Overlay</string>
     <string name="settings_performance_detail">Gelieferte Bildrate, Bildschirmaktualisierung und Ziel des Gasts</string>
     <string name="settings_feedback">Problem melden</string>

@@ -308,7 +308,7 @@
     <string name="settings_turnip_ubwc">UBWC オン</string>
     <string name="settings_turnip_sysmem">Sysmem フォールバック</string>
     <string name="settings_dynamic_passes">ダイナミックレンダリング</string>
-    <string name="settings_dynamic_passes_detail">既定ではオフです。半透明のレイヤーの周りに黒い枠が出る場合（Galaxy Tab S11 / Mali-G925 など）に試してください。通常はフレームレートが下がります。もともとこの方式で描画する GPU では何も変わりません。</string>
+    <string name="settings_dynamic_passes_detail">既定ではオフです。半透明のレイヤーの周りに黒い枠が出る場合（Galaxy Tab S11 / Mali-G925 など）に試してください。GPU によってはフレームレートが上がることも下がることもあります。もともとこの方式で描画する GPU では何も変わりません。</string>
     <string name="settings_performance">パフォーマンス情報を重ねて表示</string>
     <string name="settings_performance_detail">実際のフレームレート、画面のリフレッシュレート、ゲストの目標フレームレートを表示します</string>
     <string name="settings_feedback">問題を報告</string>

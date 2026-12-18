@@ -324,7 +324,7 @@
     <string name="settings_turnip_ubwc">UBWC Aktif</string>
     <string name="settings_turnip_sysmem">Fallback Sysmem</string>
     <string name="settings_dynamic_passes">Rendering dinamis</string>
-    <string name="settings_dynamic_passes_detail">Nonaktif secara default. Coba aktifkan jika bingkai hitam muncul di sekitar lapisan transparan, seperti pada Galaxy Tab S11 (Mali-G925). Biasanya menurunkan frame rate, dan tidak mengubah apa pun pada GPU yang sudah merender dengan cara ini.</string>
+    <string name="settings_dynamic_passes_detail">Nonaktif secara default. Coba aktifkan jika bingkai hitam muncul di sekitar lapisan transparan, seperti pada Galaxy Tab S11 (Mali-G925). Bisa menaikkan atau menurunkan frame rate tergantung GPU, dan tidak mengubah apa pun pada GPU yang sudah merender dengan cara ini.</string>
     <string name="settings_performance">Overlay performa</string>
     <string name="settings_performance_detail">Frame rate yang ditampilkan, kecepatan refresh layar, dan target sistem tamu</string>
     <string name="settings_feedback">Laporkan masalah</string>

@@ -318,7 +318,7 @@
     <string name="settings_turnip_ubwc">Bật UBWC</string>
     <string name="settings_turnip_sysmem">Dự phòng Sysmem</string>
     <string name="settings_dynamic_passes">Kết xuất động</string>
-    <string name="settings_dynamic_passes_detail">Tắt theo mặc định. Hãy thử nếu các lớp trong suốt hiện viền đen, như trên Galaxy Tab S11 (Mali-G925). Tùy chọn này thường làm giảm tốc độ khung hình và không thay đổi gì trên các GPU vốn đã kết xuất theo cách này.</string>
+    <string name="settings_dynamic_passes_detail">Tắt theo mặc định. Hãy thử nếu các lớp trong suốt hiện viền đen, như trên Galaxy Tab S11 (Mali-G925). Tùy theo GPU, tùy chọn này có thể làm tăng hoặc giảm tốc độ khung hình, và không thay đổi gì trên các GPU vốn đã kết xuất theo cách này.</string>
     <string name="settings_performance">Lớp phủ hiệu năng</string>
     <string name="settings_performance_detail">Tốc độ khung hình thực tế, tần số quét màn hình và mục tiêu của hệ thống khách</string>
     <string name="settings_feedback">Báo lỗi</string>
