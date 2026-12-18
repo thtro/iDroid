@@ -41,6 +41,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
 #include "threads.h"
 #include "trap.h"
 #include "vm.h"
@@ -1595,6 +1596,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
     if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
+    else if (sig == kTerminateSignal) shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // ends a watch as it does a futex wait
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
@@ -1623,6 +1625,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
+    shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // in the kernel: ends a watch (shm::spin_for_change) as it would a futex wait
     if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
         !g_sigchld_caught.load(std::memory_order_acquire)) {
       return;

@@ -25,6 +25,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "kevent.h"
+#include "shm.h"
 
 
 namespace idroid::threads {
@@ -156,7 +157,7 @@ struct Worker {
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
-  std::atomic<int> wake{0};
+  std::atomic<uint32_t> wake{0};
   Request req{};
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
@@ -475,8 +476,11 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
+  // A request often follows soon after the last (a workloop's next message): watched for, it
+  // costs start_worker no wake of this thread on another CPU.
   while (!w->wake.load(std::memory_order_acquire))
-    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr))
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
   t_constrained_worker = w->constrained;
 }
 
