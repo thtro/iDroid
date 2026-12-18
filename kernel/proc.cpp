@@ -366,14 +366,21 @@ void release_slot(Proc& p) {
 
 void finish_cleanup(int slot, int task, int32_t pid) {
   if (g_self != 0) {
-    shm::Hold h(g->lock);
-    Proc& initial = g->procs[0];
-    if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid)
-      initial.exited = true;  // reparented after an unreported host death
-    if (!initial.exited) {
-      shm::wake_all(&initial.child_events);
-      return;
+    Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
+    {
+      shm::Hold h(g->lock);
+      Proc& initial = g->procs[0];
+      if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid) {
+        initial.exited = true;  // reparented after an unreported host death
+        w.add_watchers(initial);
+        w.bump();
+      }
+      if (!initial.exited) {
+        shm::wake_all(&initial.child_events);
+        return;
+      }
     }
+    w.send();
   }
   // Serialize the handoff with in-flight cleanup and with other survivors.
   // Never acquire this lock with the process table locked.
