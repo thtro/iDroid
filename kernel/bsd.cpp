@@ -1200,6 +1200,7 @@ Sys do_mmap(const uint64_t* a) {
   // mprotect(PROT_NONE) guard pages merge their anon_vma into reserve_all()'s giant
   // PROT_NONE|MAP_NORESERVE VMA, which slows down fork().
   if ((flags & d::MAP_NORESERVE_) || (anon && !shared && len >= (256ull << 20))) lflags |= MAP_NORESERVE;
+  vm::MapChange change;
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
@@ -3301,6 +3302,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::mprotect_range(addr, a[1], &len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
+      vm::MapChange change;
       memobj::on_protect(addr, len, prot);
       Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));
       memobj::bump_maps_gen();

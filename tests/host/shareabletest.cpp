@@ -4,12 +4,20 @@
 // verifies populated pages preserve their contents and share future writes across aliases,
 // untouched pages remain unpopulated sparse holes when /proc/self/pagemap is available, and
 // concurrent same-source remaps do not lose populated data after the first thread replaces
-// the source VMA with a shared memfd whose PTEs are not yet faulted in.
+// the source VMA with a shared memfd whose PTEs are not yet faulted in. Then vm::move_shared
+// (a memory entry of such memory): every mapping of the memfd maps the entry's file after it,
+// with its offset and protection, and stays one memory with what another process maps of that
+// file; writers, share_at and changes of other mappings at the same time lose nothing and are
+// not left on the memfd; a refused step leaves every mapping as it was; a child forked after
+// it shares the entry's file.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -78,6 +86,110 @@ static bool has_pagemap(void* page_va, size_t hpage) {
   return ok;
 }
 
+// The name and protection of the host mapping at addr (from /proc/self/maps); false if none
+// starts there.
+static bool mapping_at(uint64_t addr, char (&name)[256], int* prot) {
+  FILE* maps = fopen("/proc/self/maps", "r");
+  if (!maps) return false;
+  char line[512];
+  bool found = false;
+  while (!found && fgets(line, sizeof line, maps)) {
+    unsigned long lo = 0;
+    char perm[8] = "";
+    int name_at = 0;
+    if (sscanf(line, "%lx-%*x %7s %*x %*s %*u %n", &lo, perm, &name_at) != 2 || lo != addr) continue;
+    found = true;
+    *prot = (perm[0] == 'r' ? PROT_READ : 0) | (perm[1] == 'w' ? PROT_WRITE : 0);
+    snprintf(name, sizeof name, "%s", line + name_at);
+    name[strcspn(name, "\n")] = 0;
+  }
+  fclose(maps);
+  return found;
+}
+
+// len bytes of private anonymous memory at a guest address (vm::release and vm::protect take
+// guest addresses only): its pages are marked used. 0 if there is no room.
+static uint64_t guest_map(uint64_t len) {
+  for (int tries = 0; tries < 256; ++tries) {
+    const uint64_t at = vm::allocate(len, vm::kAllocHint, vm::kPage);
+    if (!at) return 0;
+    void* p = mmap(reinterpret_cast<void*>(at), len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == reinterpret_cast<void*>(at)) return at;
+    if (p != MAP_FAILED) munmap(p, len);  // (its pages stay marked: the next try goes on)
+  }
+  return 0;
+}
+
+static void guest_unmap(uint64_t at, uint64_t len) {
+  if (!at) return;
+  munmap(reinterpret_cast<void*>(at), len);
+  vm::mark(at, len, false);
+}
+
+static int entry_file(uint64_t len) {
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, "shareabletest-entry", 1 /*MFD_CLOEXEC*/));
+  if (fd >= 0 && ftruncate(fd, static_cast<off_t>(len)) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+// A write fault move_shared (or make_shareable) caused waits and is taken again, as ikernel's
+// fault handler does; any other ends the test.
+static void on_segv(int sig, siginfo_t* si, void*) {
+  if (vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  signal(sig, SIG_DFL);
+}
+
+static std::atomic<bool> g_stop{false};
+
+// Adds 1 to the word at `arg` until g_stop, and returns how many times it did.
+static void* count_up(void* arg) {
+  auto* w = static_cast<volatile uint64_t*>(arg);
+  uint64_t n = 0;
+  while (!g_stop.load(std::memory_order_relaxed)) {
+    *w = *w + 1;
+    ++n;
+  }
+  return reinterpret_cast<void*>(n);
+}
+
+struct Mapper {
+  uint64_t src, len;
+  uint64_t dst[4];
+  pthread_barrier_t* go;
+  bool ok;
+};
+
+// Maps src again at each dst, as a vm_remap from another thread would.
+static void* map_again(void* arg) {
+  auto* m = static_cast<Mapper*>(arg);
+  pthread_barrier_wait(m->go);
+  m->ok = true;
+  for (uint64_t d : m->dst) m->ok = vm::share_at(m->src, m->len, d) && m->ok;
+  return nullptr;
+}
+
+struct Changer {
+  uint64_t at, len;
+  pthread_barrier_t* go;
+  bool ok;
+};
+
+// Takes one mapping of the memory away and maps fresh memory there, with a mark in it, as a
+// vm_deallocate and a vm_allocate from another thread would.
+static void* replace_one(void* arg) {
+  auto* c = static_cast<Changer*>(arg);
+  pthread_barrier_wait(c->go);
+  vm::release(c->at, c->len);
+  uint64_t at = c->at;
+  c->ok = vm::map_anon(&at, c->len, 0, 0, PROT_READ | PROT_WRITE) == 0 && at == c->at;
+  if (c->ok) *reinterpret_cast<volatile uint8_t*>(c->at) = 0xAB;
+  return nullptr;
+}
+
 static size_t count_resident(void* p, size_t len, size_t hpage) {
   std::vector<unsigned char> vec(len / hpage, 0);
   if (mincore(p, len, vec.data()) != 0) return len / hpage;
@@ -137,6 +249,200 @@ int main() {
 
   munmap(dst_p, kLen);
   munmap(src_p, kLen);
+
+  struct sigaction sa{};
+  sa.sa_sigaction = on_segv;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &sa, nullptr);
+  alarm(120);  // a move that never ends is a failure, not a test that hangs
+
+  // A memory entry of the second mapping (move_shared): memory mapped three times, the third
+  // a part of it, takes the entry's file at every mapping.
+  {
+    constexpr uint64_t kMoveLen = 16 * vm::kPage;
+    const uint64_t src = guest_map(kMoveLen), dst = guest_map(kMoveLen), part = guest_map(4 * vm::kPage);
+    check(src && dst && part, "reserve guest ranges for move_shared");
+    auto* w = reinterpret_cast<volatile uint8_t*>(src);
+    w[0] = 0x11;
+    w[3 * vm::kPage + 5] = 0x33;
+    w[kMoveLen - 1] = 0x77;
+    const bool aliased = vm::make_shareable(src, kMoveLen, PROT_READ | PROT_WRITE) &&
+                         vm::share_at(src, kMoveLen, dst) && vm::share_at(src + 2 * vm::kPage, 4 * vm::kPage, part) &&
+                         vm::protect(dst, kMoveLen, PROT_READ) == 0;
+    check(aliased, "the memory mapped at three places, the second read-only");
+    char name[256] = "";
+    int prot = 0;
+    check(mapping_at(src, name, &prot) && vm::twice_name(name), "make_shareable's file has a name of its own");
+    uint64_t off = 1, part_off = 1;
+    check(vm::shared_extent(dst, kMoveLen, &off) == kMoveLen && off == 0 &&
+              vm::shared_extent(part + vm::kPage, vm::kPage, &part_off) == kMoveLen && part_off == 3 * vm::kPage,
+          "shared_extent: the file's size and the range's offset in it");
+    check(vm::shared_extent(dst, kMoveLen + vm::kPage, &off) == 0,
+          "shared_extent: 0 for a range past the file's mappings");
+
+    const int fd = entry_file(kMoveLen);
+    check(fd >= 0 && vm::move_shared(dst, kMoveLen, fd, kMoveLen),
+          "move_shared moves the memory into the entry's file");
+    void* other = fd >= 0 ? mmap(nullptr, kMoveLen, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    struct stat st{};
+    const bool sparse =
+        fd >= 0 && fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_blocks) * 512 <= 3 * vm::kPage;
+    if (fd >= 0) close(fd);
+    check(other != MAP_FAILED, "another mapping of the entry's file (another process's)");
+    if (other != MAP_FAILED) {
+      auto* o = static_cast<volatile uint8_t*>(other);
+      auto* d = reinterpret_cast<volatile uint8_t*>(dst);
+      auto* pt = reinterpret_cast<volatile uint8_t*>(part);
+      check(o[0] == 0x11 && o[3 * vm::kPage + 5] == 0x33 && o[kMoveLen - 1] == 0x77 && o[8 * vm::kPage] == 0,
+            "the entry's file has the memory's bytes");
+      check(sparse, "pages of zeros are not written into the entry's file");
+      w[0] = 0x12;
+      w[3 * vm::kPage + 6] = 0x34;
+      check(d[0] == 0x12 && o[0] == 0x12 && pt[vm::kPage + 6] == 0x34 && o[3 * vm::kPage + 6] == 0x34,
+            "a later write reaches every mapping and the entry's file");
+
+      // A child forked now maps the entry's file too.
+      pid_t child = fork();
+      if (child == 0) {
+        alarm(5);
+        w[9] = 0x99;
+        _exit(0);
+      }
+      int status = 0;
+      const bool reaped = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                          WEXITSTATUS(status) == 0;
+      check(reaped && o[9] == 0x99 && d[9] == 0x99, "a child forked after the move writes into the entry's file");
+      munmap(other, kMoveLen);
+    }
+    int prot_src = -1, prot_dst = -1, prot_part = -1;
+    char n_src[256] = "", n_dst[256] = "", n_part[256] = "";
+    mapping_at(src, n_src, &prot_src);
+    mapping_at(dst, n_dst, &prot_dst);
+    mapping_at(part, n_part, &prot_part);
+    check(prot_src == (PROT_READ | PROT_WRITE) && prot_dst == PROT_READ && prot_part == (PROT_READ | PROT_WRITE),
+          "each mapping keeps its protection");
+    check(!vm::twice_name(n_src) && !vm::twice_name(n_dst) && !vm::twice_name(n_part) &&
+              vm::shared_extent(src, kMoveLen, &off) == 0,
+          "no mapping is left on make_shareable's file");
+    guest_unmap(src, kMoveLen);
+    guest_unmap(dst, kMoveLen);
+    guest_unmap(part, 4 * vm::kPage);
+  }
+
+  // A step the host refuses (the entry's file cannot be mapped: open write-only) leaves the
+  // memory where it was, every mapping with its protection, and nothing in the file.
+  {
+    constexpr uint64_t kMoveLen = 4 * vm::kPage;
+    const uint64_t src = guest_map(kMoveLen), dst = guest_map(kMoveLen);
+    auto* w = reinterpret_cast<volatile uint8_t*>(src);
+    auto* d = reinterpret_cast<volatile uint8_t*>(dst);
+    bool ok = src && dst;
+    if (ok) {
+      w[0] = 0x21;
+      ok = vm::make_shareable(src, kMoveLen, PROT_READ | PROT_WRITE) && vm::share_at(src, kMoveLen, dst) &&
+           vm::protect(dst, kMoveLen, PROT_READ) == 0;
+    }
+    char path[64];
+    const int fd = entry_file(kMoveLen);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    const int wronly = fd >= 0 ? open(path, O_WRONLY | O_CLOEXEC) : -1;
+    check(ok && wronly >= 0 && !vm::move_shared(dst, kMoveLen, wronly, kMoveLen),
+          "move_shared refuses a file it cannot map");
+    struct stat st{};
+    check(fd >= 0 && fstat(fd, &st) == 0 && st.st_blocks == 0, "nothing was written into that file");
+    char n_src[256] = "", n_dst[256] = "";
+    int prot_src = -1, prot_dst = -1;
+    mapping_at(src, n_src, &prot_src);
+    mapping_at(dst, n_dst, &prot_dst);
+    uint64_t off = 0;
+    check(vm::twice_name(n_src) && vm::twice_name(n_dst) && !strcmp(n_src, n_dst) &&
+              vm::shared_extent(dst, kMoveLen, &off) == kMoveLen && prot_src == (PROT_READ | PROT_WRITE) &&
+              prot_dst == PROT_READ,
+          "after a refusal every mapping is as it was");
+    if (ok) {
+      w[1] = 0x22;
+      check(d[0] == 0x21 && d[1] == 0x22, "and the mappings are still one memory");
+    }
+    if (wronly >= 0) close(wronly);
+    if (fd >= 0) close(fd);
+    guest_unmap(src, kMoveLen);
+    guest_unmap(dst, kMoveLen);
+  }
+
+  // At the same time as the move: a thread writing through the first mapping, one mapping the
+  // memory again at four more places (share_at), one taking another mapping of it away and
+  // putting fresh memory there. No write is lost, every new mapping is on the entry's file, and
+  // the fresh memory is left alone.
+  {
+    constexpr int kRounds = 40;
+    constexpr uint64_t kMoveLen = 4 * vm::kPage;
+    int lost = 0, left = 0, overwritten = 0, refused = 0;
+    for (int round = 0; round < kRounds; ++round) {
+      const uint64_t src = guest_map(kMoveLen), ro = guest_map(kMoveLen), gone = guest_map(kMoveLen);
+      Mapper mapper{src, kMoveLen, {}, nullptr, false};
+      for (uint64_t& d : mapper.dst) d = guest_map(kMoveLen);
+      const int fd = entry_file(kMoveLen);
+      bool ok = src && ro && gone && fd >= 0;
+      for (uint64_t d : mapper.dst) ok = ok && d;
+      ok = ok && vm::make_shareable(src, kMoveLen, PROT_READ | PROT_WRITE) && vm::share_at(src, kMoveLen, ro) &&
+           vm::share_at(src, kMoveLen, gone) && vm::protect(ro, kMoveLen, PROT_READ) == 0;
+      if (!ok) {
+        ++refused;
+      } else {
+        pthread_barrier_t go;
+        pthread_barrier_init(&go, nullptr, 3);
+        mapper.go = &go;
+        Changer changer{gone, kMoveLen, &go, false};
+        g_stop = false;
+        pthread_t writer, map_thread, change_thread;
+        pthread_create(&writer, nullptr, count_up, reinterpret_cast<void*>(src + 64));
+        pthread_create(&map_thread, nullptr, map_again, &mapper);
+        pthread_create(&change_thread, nullptr, replace_one, &changer);
+        pthread_barrier_wait(&go);
+        const bool moved = vm::move_shared(ro, kMoveLen, fd, kMoveLen);
+        pthread_join(map_thread, nullptr);
+        pthread_join(change_thread, nullptr);
+        usleep(1000);  // a few more writes after it all
+        g_stop = true;
+        void* counted = nullptr;
+        pthread_join(writer, &counted);
+        pthread_barrier_destroy(&go);
+
+        uint64_t file_word = 0;
+        const bool read = pread(fd, &file_word, sizeof file_word, 64) == static_cast<ssize_t>(sizeof file_word);
+        if (!moved || !mapper.ok || !changer.ok || !read) ++refused;
+        if (file_word != reinterpret_cast<uint64_t>(counted) ||
+            *reinterpret_cast<volatile uint64_t*>(ro + 64) != reinterpret_cast<uint64_t>(counted))
+          ++lost;
+        auto* w = reinterpret_cast<volatile uint8_t*>(src);
+        w[200] = static_cast<uint8_t>(round + 1);
+        uint8_t file_byte = 0;
+        (void)!pread(fd, &file_byte, 1, 200);
+        uint64_t off = 0;
+        const uint8_t mark = static_cast<uint8_t>(round + 1);
+        bool all_moved = file_byte == mark && vm::shared_extent(src, kMoveLen, &off) == 0;
+        for (uint64_t d : mapper.dst)
+          all_moved = all_moved && reinterpret_cast<volatile uint8_t*>(d)[200] == mark &&
+                      vm::shared_extent(d, kMoveLen, &off) == 0;
+        if (!all_moved) ++left;
+        // Fresh memory, not the entry's file: its mark only there, the others' byte not.
+        auto* g = reinterpret_cast<volatile uint8_t*>(gone);
+        if (g[0] != 0xAB || g[200] != 0 || w[0] == 0xAB) ++overwritten;
+      }
+      if (fd >= 0) close(fd);
+      guest_unmap(src, kMoveLen);
+      guest_unmap(ro, kMoveLen);
+      guest_unmap(gone, kMoveLen);
+      for (uint64_t d : mapper.dst) guest_unmap(d, kMoveLen);
+    }
+    printf("  move_shared races: %d rounds, %d refused, %d lost writes, %d left behind, %d overwritten\n", kRounds,
+           refused, lost, left, overwritten);
+    check(refused == 0, "every move and change in the races succeeds");
+    check(lost == 0, "no write made during a move is lost");
+    check(left == 0, "a mapping made during a move ends on the entry's file");
+    check(overwritten == 0, "memory mapped during a move in place of one of its mappings is left alone");
+  }
+  alarm(0);
 
   // Concurrent same-source remaps: 4 threads simultaneously call make_shareable + share_at on the
   // same private anonymous range (simulating threads that classified the mapping before taking

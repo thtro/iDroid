@@ -1,0 +1,17 @@
+allocate: 0
+remap: 0
+protect: 0
+entry: 0
+entry size: 0x10000
+map: 0
+client sees the bytes: 1
+second mapping sees later writes: 1
+client sees later writes: 1
+remap again: 0
+entry again: 0
+map again: 0
+both clients see the next write: 1
+deallocate the second mappings: 0
+clients see writes after the second mappings are gone: 1
+first mapping prot: 3
+end: reached

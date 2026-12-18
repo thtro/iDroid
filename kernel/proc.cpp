@@ -99,7 +99,7 @@ pid_t fork_guest() {
   vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
   pid_t child = ::fork();
   const int saved_errno = errno;
-  vm::share_after_fork();
+  vm::share_after_fork(child == 0);
   probes_after_fork();
   sandbox::after_fork(child == 0);
   kevent::after_fork(child == 0);

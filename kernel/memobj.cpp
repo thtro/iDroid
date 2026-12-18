@@ -1874,6 +1874,36 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   return copy_bytes(src, size, dst, /*dst_checked=*/true);
 }
 
+namespace {
+
+// An entry of [addr, addr + len), memory make_shareable made: that memory is mapped in this
+// process at two places or more, written through any of them (launchservicesd keeps a page for
+// its clients so: it gives them an entry of a read-only second mapping and writes through the
+// first), and only this process can open its file. Its bytes go into the entry's file, which
+// all of its mappings then map (vm::move_shared): what the process writes at any of them, the
+// processes that map the entry read. A copy of the bytes at the entry's range alone would leave
+// the other mappings apart from the entry, and those processes with what it was when made.
+// Returns the entry, or -1 if the memory stays where it is (make_entry then copies it).
+int share_twice(uint64_t addr, uint64_t len) {
+  uint64_t off = 0;
+  const uint64_t extent = vm::shared_extent(addr, len, &off);
+  if (!extent) return -1;
+  int idx = -1;
+  int fd = new_backing(extent, &idx, /*immutable=*/false);
+  if (fd < 0) return -1;
+  const bool moved = vm::move_shared(addr, len, fd, extent);
+  close(fd);
+  // The mappings keep the file; the entry holds its own reference.
+  const int entry = moved ? new_view(idx, off, len, /*imm_filter=*/0) : -1;
+  port_gone(static_cast<uint64_t>(idx));
+  if (moved)
+    ILOG(kVm, "memory entry from %#llx: its memory moved into entry %d (+%#llx), as %d", (unsigned long long)addr,
+         idx, (unsigned long long)off, entry);
+  return entry;
+}
+
+}  // namespace
+
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name) {
   ensure_table();
   uint64_t len = vm::round_up(*size);
@@ -1945,6 +1975,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       bool shared_ok = true;
       int shared_id = -1;
       uint64_t base_off = 0;
+      bool twice = false;  // it begins in memory make_shareable made
       visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int host_prot, bool shared,
                            const char* p) {
         if (lo > cursor) {
@@ -1954,6 +1985,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         }
         if (hi <= cursor) return true;
         const uint64_t s_hi = std::min(hi, end);
+        if (cursor == addr) twice = shared && vm::twice_name(p);
         if (shared_ok) {
           const char* m = shared ? strstr(p, "/.ikernel-shm/mem-") : nullptr;
           if (!m || strstr(m, "(deleted)")) {
@@ -2006,6 +2038,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         }
       }
       if (!covered || cursor < end || slices.empty()) return 1;  // KERN_INVALID_ADDRESS
+      if (twice) {
+        const int idx = share_twice(addr, len);
+        if (idx > 0) {
+          *size = len;
+          *name = port_for(idx);
+          return 0;
+        }
+      }
     }
   }
 
@@ -2089,6 +2129,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         // READ-only CoW records survive prepare_write. Invalidate them before
         // replacement, and publish the new records under the same lookup lock.
         // No guest bytes are read or written in this critical section.
+        vm::MapChange change;
         LocalGuard lg;
         remove_overlap_locked(addr, addr + len);
         for (const auto& s : slices) {

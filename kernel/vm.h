@@ -117,9 +117,11 @@ void reset_reclaim_lock_after_fork();
 // Around the host's fork (proc.cpp fork_guest), after every other lock: make_shareable's
 // lock is held across it, so no child is forked with a range half moved into its memory
 // file (read-only, its writes held for good) and that lock taken by a thread it does not
-// have. Nothing that fork_guest holds is taken under it.
+// have. Nothing that fork_guest holds is taken under it. In the child (`child`), the count
+// of MapChanges and a move_shared waiting for them start again from none: the threads they
+// were in are not there.
 void share_before_fork();
-void share_after_fork();
+void share_after_fork(bool child);
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.
 // In place where the host lets a mapping be writable and executable at once; else the
@@ -133,12 +135,46 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = fa
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write
 // faults are held: write_held), so no write is lost. False if the host refuses.
+// The file is this process's own: no other process can open it. In the host's map of the
+// process its name starts with "/memfd:" and kTwicePrefix, and no other file of the
+// process has the same name (twice_name).
 bool make_shareable(uint64_t addr, uint64_t len, int prot);
+inline constexpr const char* kTwicePrefix = "ikernel-twice-";
+// Whether a mapping's name in the host's map is that of a file make_shareable made.
+bool twice_name(const char* path);
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);
-// In the fault handler: whether a write fault at `addr` is one make_shareable caused. It
-// returns once the memory is writable again, and the instruction is to be run again.
+// In the fault handler: whether a write fault at `addr` is one make_shareable or move_shared
+// caused. It returns once the memory is writable again, and the instruction is to be run again.
 bool write_held(uint64_t addr);
+
+// A memory entry of [addr, addr + len), memory make_shareable made, is to be the same memory
+// for the processes that map the entry, which open its file by name and cannot open
+// make_shareable's. shared_extent: the size of the file that can hold all of that memory (the
+// end of the furthest of its mappings in this process), with *off where addr is in it; 0 if
+// the range is not all in one such file, at consecutive offsets.
+uint64_t shared_extent(uint64_t addr, uint64_t len, uint64_t* off);
+// move_shared: the memory's bytes go into the entry's file `fd` (size bytes, all zero), and
+// every mapping of it in this process maps fd instead, with the same offset and protection,
+// so that what is written at any of them is what the entry's mappings read. Threads that write
+// there meanwhile wait (write_held), and changes of mappings (MapChange) and share_at wait for
+// it to end, so none is lost or left on the old file. False, with every mapping as it was,
+// if the memory is no longer there, has more than kMovedMax mappings or reaches past size, or
+// if the host refuses a step.
+inline constexpr int kMovedMax = 32;
+bool move_shared(uint64_t addr, uint64_t len, int fd, uint64_t size);
+
+// Held over a change of the guest's mappings (vm_deallocate, vm_protect, a mapping put over
+// others) by the code that makes it, from before it looks at what is there to after the
+// host's call: move_shared waits for the changes under way before it looks for the mappings
+// it moves, and a change waits while a move runs, so no change is undone or overwritten by a
+// move. One may be inside another on the same thread.
+struct MapChange {
+  MapChange();
+  ~MapChange();
+  MapChange(const MapChange&) = delete;
+  MapChange& operator=(const MapChange&) = delete;
+};
 
 }  // namespace idroid::vm

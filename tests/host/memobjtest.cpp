@@ -133,6 +133,11 @@ void release(uint64_t addr, uint64_t len) {
 }
 bool share_at(uint64_t, uint64_t, uint64_t) { return false; }
 bool write_held(uint64_t) { return false; }
+bool twice_name(const char*) { return false; }
+uint64_t shared_extent(uint64_t, uint64_t, uint64_t*) { return 0; }
+bool move_shared(uint64_t, uint64_t, int, uint64_t) { return false; }
+MapChange::MapChange() {}
+MapChange::~MapChange() {}
 }  // namespace vm
 
 }  // namespace idroid

@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <mutex>
 #include <new>
 
@@ -352,6 +353,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
 
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
+  MapChange change;
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
@@ -403,6 +405,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
+  MapChange change;
   memobj::on_unmap(addr, len);
   int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
   if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
@@ -446,6 +449,7 @@ int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(end) - addr;
   if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
+  MapChange change;
   const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   const bool check_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) && len <= (4ull << 20);
@@ -516,18 +520,58 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
 
 namespace {
 
-// The range whose writers make_shareable holds, and when it let them go: a write fault
-// taken while it held may reach its handler after.
-std::mutex g_share_lock;  // one make_shareable at a time
-std::atomic<uint64_t> g_held_lo{0}, g_held_hi{0};
-std::atomic<uint32_t> g_holding{0};  // 1 while the range is held
+// The ranges whose writers make_shareable or move_shared holds, and when they let them go: a
+// write fault taken while they held may reach its handler after.
+std::mutex g_share_lock;  // one make_shareable, share_at or move_shared at a time
+std::atomic<uint64_t> g_held_lo[kMovedMax], g_held_hi[kMovedMax];
+std::atomic<int> g_held_n{0};
+std::atomic<uint32_t> g_holding{0};  // 1 while the ranges are held
 std::atomic<int64_t> g_released_ns{0};
+std::atomic<uint32_t> g_twice_files{0};  // make_shareable's files so far: each its own name
+
+// MapChange and move_shared: g_moving is 1 while a move waits for the changes under way or
+// runs, g_changing counts the changes under way.
+std::atomic<uint32_t> g_moving{0};
+std::atomic<uint32_t> g_changing{0};
+thread_local int t_changing = 0;  // this thread's MapChanges, one inside another
+
+constexpr int64_t kWaitStepNs = 100 * 1000000ll;
 
 int64_t monotonic_ns() {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
+
+// Its writers wait (write_held) from now on, until release_writers.
+void hold_writers(const uint64_t* lo, const uint64_t* hi, int n) {
+  for (int i = 0; i < n; ++i) {
+    g_held_lo[i] = lo[i];
+    g_held_hi[i] = hi[i];
+  }
+  g_held_n = n;
+  g_holding = 1;
+}
+
+void release_writers() {
+  g_released_ns = monotonic_ns();
+  g_holding = 0;
+  shm::futex_wake_all(&g_holding);
+}
+
+// A move: it waits for the changes of mappings under way, and those that begin wait for it.
+// Moves wait for each other.
+struct MoveGate {
+  MoveGate() {
+    for (uint32_t idle = 0; !g_moving.compare_exchange_strong(idle, 1); idle = 0)
+      shm::wait_raw(&g_moving, 1, kWaitStepNs);
+    for (uint32_t c; (c = g_changing.load()) != 0;) shm::wait_raw(&g_changing, c, kWaitStepNs);
+  }
+  ~MoveGate() {
+    g_moving = 0;
+    shm::futex_wake_all(&g_moving);
+  }
+};
 
 bool pwrite_all(int fd, const uint8_t* buf, size_t len, uint64_t off) {
   size_t done = 0;
@@ -635,6 +679,101 @@ bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
   return true;
 }
 
+// One mapping of a file make_shareable made: [lo, hi) maps it from offset off.
+struct Alias {
+  uint64_t lo, hi, off;
+  int prot;
+};
+
+constexpr size_t kTwiceNameMax = 64;
+
+template <typename Visit>
+void scan_own_maps(uint64_t from, Visit&& visit) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  memobj::scan_maps_fd(fd, from, visit);
+  close(fd);
+}
+
+const char* skip_blanks(const char* p) {
+  while (*p == ' ' || *p == '\t') ++p;
+  return p;
+}
+
+// The file make_shareable made that all of [addr, addr + len) maps, at consecutive offsets:
+// its name in the host's map, and where addr is in it. False if there is none.
+bool twice_file_at(uint64_t addr, uint64_t len, char (&name)[kTwiceNameMax], uint64_t* off) {
+  const uint64_t end = addr + len;
+  uint64_t cursor = addr;
+  bool ok = true;
+  name[0] = 0;
+  scan_own_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t foff, int, bool shared, const char* p) {
+    if (hi <= cursor) return true;
+    p = skip_blanks(p);
+    const uint64_t at = foff + (cursor - lo);
+    if (lo > cursor || !shared || !twice_name(p)) {
+      ok = false;
+    } else if (cursor == addr) {
+      ok = strlen(p) < sizeof name;
+      if (ok) {
+        strcpy(name, p);
+        *off = at;
+      }
+    } else {
+      ok = strcmp(p, name) == 0 && at == *off + (cursor - addr);
+    }
+    cursor = hi < end ? hi : end;
+    return ok && cursor < end;
+  });
+  return ok && cursor >= end && name[0];
+}
+
+// The mappings of the file named `name` in this process: how many (into a, at most kMovedMax),
+// or -1 if there are more.
+int twice_mappings(const char* name, Alias* a) {
+  int n = 0;
+  scan_own_maps(0, [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char* p) {
+    if (!shared || strcmp(skip_blanks(p), name) != 0) return true;
+    if (n == kMovedMax) {
+      n = -1;
+      return false;
+    }
+    a[n++] = {lo, hi, off, prot};
+    return true;
+  });
+  return n;
+}
+
+bool all_zero(const uint8_t* p, size_t n) {
+  for (size_t i = 0; i < n; i += sizeof(uint64_t)) {
+    uint64_t w;
+    memcpy(&w, p + i, sizeof w);
+    if (w) return false;
+  }
+  return true;
+}
+
+// Writes into fd (all zero) the bytes of the n mappings `a`, read where `from` maps the same
+// pages: each offset once, and nothing of what reads as zero, which the file already is.
+bool copy_aliases(int fd, const Alias* a, uint8_t* const* from, int n) {
+  int order[kMovedMax];
+  for (int i = 0; i < n; ++i) order[i] = i;
+  std::sort(order, order + n, [a](int x, int y) { return a[x].off < a[y].off; });
+  uint64_t done = 0;  // the offsets below are in the file
+  for (int k = 0; k < n; ++k) {
+    const Alias& m = a[order[k]];
+    const uint64_t end = m.off + (m.hi - m.lo);
+    for (uint64_t at = std::max(m.off, done); at < end;) {
+      const size_t step = static_cast<size_t>(std::min<uint64_t>(kPage - (at & (kPage - 1)), end - at));
+      const uint8_t* bytes = from[order[k]] + (at - m.off);
+      if (!all_zero(bytes, step) && !pwrite_all(fd, bytes, step, at)) return false;
+      at += step;
+    }
+    done = std::max(done, end);
+  }
+  return true;
+}
+
 }  // namespace
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
@@ -644,16 +783,18 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   std::lock_guard<std::mutex> hold(g_share_lock);
   const ShareSource kind = classify_share_source(addr, len);
   if (kind == ShareSource::kAlreadyShared) return true;
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
+  // Each file its own name, by which move_shared finds every mapping of it.
+  char name[kTwiceNameMax];
+  snprintf(name, sizeof name, "%s%u", kTwicePrefix, g_twice_files.fetch_add(1) + 1);
+  int fd = static_cast<int>(syscall(SYS_memfd_create, name, 1 /*MFD_CLOEXEC*/));
   if (fd < 0) return false;
   if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
     close(fd);
     return false;
   }
   void* at = reinterpret_cast<void*>(addr);
-  g_held_lo = addr;
-  g_held_hi = addr + len;
-  g_holding = 1;
+  const uint64_t held_hi = addr + len;
+  hold_writers(&addr, &held_hi, 1);
   // Read-only while its bytes move, so they are the same in the file as in the memory it
   // replaces.
   mprotect(at, len, PROT_READ);
@@ -668,13 +809,20 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   if (!ok) mprotect(at, len, prot);
   memobj::bump_maps_gen();
   close(fd);
-  g_released_ns = monotonic_ns();
-  g_holding = 0;
-  syscall(SYS_futex, &g_holding, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+  release_writers();
   return ok;
 }
 
+bool twice_name(const char* path) {
+  path = skip_blanks(path);
+  return strncmp(path, "/memfd:", 7) == 0 && strncmp(path + 7, kTwicePrefix, strlen(kTwicePrefix)) == 0;
+}
+
 bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
+  // A mapping of a file make_shareable made is made while no move_shared runs: one either
+  // finds it, or maps what it moved.
+  MapChange change;
+  std::lock_guard<std::mutex> hold(g_share_lock);
   memobj::on_unmap(dst, len);
   note_ro_cache_write(dst, len);
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.
@@ -685,10 +833,125 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 }
 
 bool write_held(uint64_t addr) {
-  if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
-  while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
+  bool held = false;
+  for (int i = 0, n = g_held_n.load(); i < n && !held; ++i)
+    held = addr >= g_held_lo[i].load() && addr < g_held_hi[i].load();
+  if (!held) return false;
+  while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, kWaitStepNs);
   // One taken while the range was held; a fault there long after it is another matter.
   return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+}
+
+uint64_t shared_extent(uint64_t addr, uint64_t len, uint64_t* off) {
+  char name[kTwiceNameMax];
+  Alias a[kMovedMax];
+  if (!len || !twice_file_at(addr, len, name, off)) return 0;
+  const int n = twice_mappings(name, a);
+  uint64_t extent = 0;
+  for (int i = 0; i < n; ++i) extent = std::max(extent, a[i].off + (a[i].hi - a[i].lo));
+  return extent;
+}
+
+bool move_shared(uint64_t addr, uint64_t len, int fd, uint64_t size) {
+  if (t_changing > 0) return false;  // it would wait for itself
+  MoveGate gate;
+  std::lock_guard<std::mutex> lock(g_share_lock);  // no make_shareable, share_at or fork meanwhile
+  // What maps the file now: no mapping of it is made, changed or taken away until the end.
+  char name[kTwiceNameMax];
+  uint64_t off = 0;
+  Alias a[kMovedMax];
+  if (!twice_file_at(addr, len, name, &off)) return false;
+  const int n = twice_mappings(name, a);
+  if (n <= 0) return false;
+  for (int i = 0; i < n; ++i)
+    if (a[i].off + (a[i].hi - a[i].lo) > size) return false;
+
+  // The writable ones read-only while the bytes move, so the file gets them as they are when
+  // the mappings change, and nothing is written to it before every mapping maps it.
+  uint64_t lo[kMovedMax], hi[kMovedMax];
+  int writable = 0;
+  for (int i = 0; i < n; ++i)
+    if (a[i].prot & PROT_WRITE) {
+      lo[writable] = a[i].lo;
+      hi[writable++] = a[i].hi;
+    }
+  hold_writers(lo, hi, writable);
+  for (int i = 0; i < n; ++i)
+    if (a[i].prot & PROT_WRITE)
+      mprotect(reinterpret_cast<void*>(a[i].lo), a[i].hi - a[i].lo, a[i].prot & ~PROT_WRITE);
+  // Each mapping's pages again, elsewhere (to read the bytes from, and to put back if the host
+  // refuses a step), and the entry's file where it will be.
+  uint8_t* old[kMovedMax] = {};
+  void* fresh[kMovedMax] = {};
+  int err = 0;  // the step the host refused, if any
+  for (int i = 0; i < n && !err; ++i) {
+    const uint64_t n_bytes = a[i].hi - a[i].lo;
+    void* p = mremap(reinterpret_cast<void*>(a[i].lo), 0, n_bytes, MREMAP_MAYMOVE);
+    if (p == MAP_FAILED) {
+      err = errno;
+      break;
+    }
+    old[i] = static_cast<uint8_t*>(p);
+    p = mprotect(p, n_bytes, PROT_READ) == 0
+            ? mmap(nullptr, n_bytes, a[i].prot & ~PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(a[i].off))
+            : MAP_FAILED;
+    if (p == MAP_FAILED) err = errno;
+    else fresh[i] = p;
+  }
+  if (!err && !copy_aliases(fd, a, old, n)) err = errno ? errno : EIO;
+  int moved = 0;
+  for (; !err && moved < n; ++moved) {
+    const Alias& m = a[moved];
+    note_ro_cache_write(m.lo, m.hi - m.lo);
+    if (mremap(fresh[moved], m.hi - m.lo, m.hi - m.lo, MREMAP_MAYMOVE | MREMAP_FIXED,
+               reinterpret_cast<void*>(m.lo)) == MAP_FAILED) {
+      err = errno;
+      break;
+    }
+    fresh[moved] = nullptr;
+  }
+  const bool ok = !err;
+  for (int i = 0; i < n; ++i) {
+    const Alias& m = a[i];
+    void* at = reinterpret_cast<void*>(m.lo);
+    if (!ok && i < moved) {
+      // Its old pages again, which have every byte (nothing was written to the file).
+      if (mremap(old[i], m.hi - m.lo, m.hi - m.lo, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED)
+        old[i] = nullptr;
+      else
+        logf("ikernel: move_shared: %#llx+%#llx cannot be put back (%s): it is apart from %s from now on",
+             (unsigned long long)m.lo, (unsigned long long)(m.hi - m.lo), strerror(errno), name);
+    }
+    if ((m.prot & PROT_WRITE) && mprotect(at, m.hi - m.lo, m.prot) != 0)
+      logf("ikernel: move_shared: %#llx+%#llx stays read-only: %s", (unsigned long long)m.lo,
+           (unsigned long long)(m.hi - m.lo), strerror(errno));
+    if (fresh[i]) munmap(fresh[i], m.hi - m.lo);
+    if (old[i]) munmap(old[i], m.hi - m.lo);
+    memobj::forget_region(m.lo, m.hi - m.lo);
+  }
+  memobj::bump_maps_gen();
+  release_writers();
+  if (!ok) logf("ikernel: move_shared: %s (%d mappings) stays where it is: %s", name, n, strerror(err));
+  return ok;
+}
+
+MapChange::MapChange() {
+  if (t_changing++ > 0) {  // inside another: a move already waits for that one
+    g_changing.fetch_add(1);
+    return;
+  }
+  for (;;) {
+    g_changing.fetch_add(1);
+    if (g_moving.load() == 0) return;
+    // A move waits for the changes under way, or runs: it goes first.
+    if (g_changing.fetch_sub(1) == 1) shm::futex_wake_all(&g_changing);
+    while (g_moving.load() == 1) shm::wait_raw(&g_moving, 1, kWaitStepNs);
+  }
+}
+
+MapChange::~MapChange() {
+  --t_changing;
+  if (g_changing.fetch_sub(1) == 1 && g_moving.load() == 1) shm::futex_wake_all(&g_changing);
 }
 
 namespace {
@@ -875,6 +1138,12 @@ void reset_reclaim_lock_after_fork() { new (&g_reclaim_lock) Lock(); }
 
 void share_before_fork() { g_share_lock.lock(); }
 
-void share_after_fork() { g_share_lock.unlock(); }
+void share_after_fork(bool child) {
+  if (child) {
+    g_changing = 0;
+    g_moving = 0;
+  }
+  g_share_lock.unlock();
+}
 
 }  // namespace idroid::vm
