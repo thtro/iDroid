@@ -781,12 +781,15 @@ void pw_remove(int i) {
     return;
   }
   // The last EVFILT_PROC knote of this process on its pid: the target's events stop waking
-  // this process's watcher (proc::watch_proc subscribed it at registration).
+  // this process's watcher (proc::watch_proc subscribed it at registration). The pid is the
+  // ident's low 32 bits, as XNU's filt_procattach takes it ((int)kn_id), so idents that differ
+  // only above them are separate knotes on one process, and one subscription.
+  const int32_t pid = static_cast<int32_t>(k.kev.ident);
   for (uint16_t cur = g_pw_head; cur; cur = g_knotes[cur - 1].pw_next) {
     const Knote& o = g_knotes[cur - 1];
-    if (o.kev.filter == EVFILT_PROC && o.kev.ident == k.kev.ident) return;
+    if (o.kev.filter == EVFILT_PROC && static_cast<int32_t>(o.kev.ident) == pid) return;
   }
-  proc::unwatch_proc(static_cast<int32_t>(k.kev.ident));
+  proc::unwatch_proc(pid);
 }
 
 void detach_knote(int i) {

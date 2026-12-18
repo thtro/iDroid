@@ -307,6 +307,25 @@ int main() {
   errs += kevent::kevent(ctx, 369, args_add2).err != 0;
   check(!errs && !proc::g_proc_sub.load() && proc::g_unwatches.load() == 1 && !proc::g_bad_unwatches.load(),
         "the last EVFILT_PROC on the pid drops the subscription");
+  // Idents that differ only above the low 32 bits are two knotes on one pid (XNU's
+  // filt_procattach looks up (int)kn_id): deleting either keeps the other's subscription.
+  constexpr uint64_t kWide = 0x100000065ull;  // pid 101 in the low 32 bits
+  errs += add(101, -5, 0x1, 0x20000000) != 0;
+  errs += add(kWide, -5, 0x1, 0x20000000) != 0;
+  check(!errs && proc::g_proc_sub.load() == 1, "an ident with high bits set watches its low 32 bits' pid");
+  errs += add(101, -5, 0x2) != 0;
+  check(!errs && proc::g_proc_sub.load() == 1 && proc::g_unwatches.load() == 1,
+        "an EVFILT_PROC whose ident differs above 32 bits keeps the pid's subscription");
+  sleep_ms(50);
+  ++proc::g_execs;
+  shm::wake_all(&proc::g_sig_events);
+  sleep_ms(100);
+  got = kevent::kevent(ctx, 369, args_many);
+  check(got.v0 == 1 && evs[0].filter == -5 && evs[0].ident == kWide && evs[0].fflags == 0x20000000,
+        "the remaining knote on the pid still fires");
+  errs += add(kWide, -5, 0x2) != 0;
+  check(!errs && !proc::g_proc_sub.load() && proc::g_unwatches.load() == 2 && !proc::g_bad_unwatches.load(),
+        "deleting it too drops the subscription, once");
   sleep_ms(50);
   st0 = proc::g_state_reads.load();
   ++proc::g_execs;
