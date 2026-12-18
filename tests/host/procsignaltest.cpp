@@ -149,5 +149,83 @@ int main() {
       return 1;
     }
   puts("ok batched process event reads");
+
+  // Targeted watcher wakeups: pid 1 sleeps on the table's word, any other process on its own.
+  if (p::events_word() != &table.events) {
+    fprintf(stderr, "pid 1 does not watch the table's word\n");
+    return 1;
+  }
+  p::g_self = 1;
+  const bool own_word = p::events_word() == &child.wake_seq;
+  p::g_self = 0;
+  // An EVFILT_PROC registration reads the target and subscribes this process (slot 0) in one
+  // hold; a missing pid subscribes nothing.
+  uint32_t execs = 0, forks = 0;
+  bool exited = false;
+  int32_t status = 0;
+  p::ExitWatch dead_watch{nullptr, 1, 7, 0};
+  p::ExitWatch* dw = &dead_watch;
+  const bool watched = p::watch_proc(7, &execs, &forks, &exited, &status, &dw) && exited &&
+                       status == 0x0100 && forks == 1;
+  const bool missing = p::watch_proc(99, &execs, &forks, &exited, &status, &dw);
+  if (!own_word || !watched || missing ||
+      dead.watchers[0] != 1 || child.watchers[0] || table.lock.s_.load()) {
+    fprintf(stderr, "watch_proc: own=%d watched=%d missing=%d bits=%llx\n", own_word, watched, missing,
+            static_cast<unsigned long long>(dead.watchers[0]));
+    return 1;
+  }
+  // A signal posted to a watched process wakes it alone (and pid 1, as every event).
+  child.sig_watched = true;
+  const uint32_t ev0 = table.events.load(), self0 = table.procs[0].wake_seq.load(),
+                 child0 = child.wake_seq.load(), dead0 = dead.wake_seq.load();
+  p::post_signal(2, 15);
+  if (child.wake_seq.load() != child0 + 1 || table.events.load() != ev0 + 1 ||
+      table.procs[0].wake_seq.load() != self0 || dead.wake_seq.load() != dead0) {
+    fprintf(stderr, "post_signal woke the wrong watchers\n");
+    return 1;
+  }
+  // A process event wakes the subscribers of the process it happens to, once each.
+  {
+    p::Wakes w;
+    {
+      idroid::shm::Hold h(table.lock);
+      w.add_watchers(dead);
+      w.add_watchers(dead);
+      w.bump();
+    }
+    w.send();
+  }
+  if (table.procs[0].wake_seq.load() != self0 + 1 || child.wake_seq.load() != child0 + 1 ||
+      dead.wake_seq.load() != dead0 || table.events.load() != ev0 + 2) {
+    fprintf(stderr, "subscribers not woken once\n");
+    return 1;
+  }
+  // Unsubscribing, and a slot taken by a new process, drop what its old occupant followed.
+  p::unwatch_proc(7);
+  const bool unwatched = dead.watchers[0] == 0;
+  p::watch_proc(7, &execs, &forks, &exited, &status, &dw);
+  child.watchers[0] = 1;
+  p::reset_watch_slot(0);
+  if (!unwatched || dead.watchers[0] || child.watchers[0] || table.lock.s_.load()) {
+    fprintf(stderr, "subscriptions outlive unwatch or slot reuse\n");
+    return 1;
+  }
+  puts("ok targeted process watcher wakeups");
+
+  // SIGKILL through a process group: the victim never reports its exit, so its parent's
+  // observer is woken now and treats it as exiting until it is found gone.
+  child.pgid = 2;
+  child.ppid = 1;
+  child.parent_slot = 0;
+  const uint32_t observer0 = table.procs[0].child_events.load();
+  calls = 0;
+  idroid::trap::Ctx kctx{};
+  uint64_t group_kill[] = {static_cast<uint64_t>(static_cast<int64_t>(-2)), 9, 0};
+  if (p::kill(kctx, group_kill).err || calls != 1 || target != child.host_pid || signo != SIGKILL ||
+      !child.killed || table.procs[0].child_events.load() == observer0 || table.lock.s_.load()) {
+    fprintf(stderr, "group SIGKILL: calls=%d killed=%d\n", calls, child.killed);
+    return 1;
+  }
+  puts("ok group kill wakes the parent's observer");
   return 0;
 }

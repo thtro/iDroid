@@ -29,15 +29,27 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
 
-// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
-// process's counters. False if there is no such process.
+// The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
+// futex-woken after the events it follows: exec, fork and exit of the processes it has
+// EVFILT_PROC knotes on (watch_proc), and the signals posted to it while it has a signal
+// watch. Its own word, not one every process shares, so an event wakes only those it
+// concerns. Pid 1's is the table's word, which every process event bumps. Null before init.
 std::atomic<uint32_t>* events_word();
 struct ExitWatch;
 void unwatch_exit(ExitWatch* watch);
+// EVFILT_PROC: a process's counters. False if there is no such process.
 // A knote passes a null handle at registration and keeps the resulting
 // handle until detach. After collection, false still returns its exit status.
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch = nullptr);
+// event_state for an EVFILT_PROC registration: also subscribes this process's watcher to
+// `pid`'s exec, fork and exit, in the same lock hold, so an event cannot slip between the
+// read and the subscription. Nothing is subscribed when it returns false.
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                ExitWatch** watch);
+// This process has no EVFILT_PROC knote on `pid` any more: stop waking its watcher for it.
+// (A subscription left behind only costs spurious wakeups; it goes with either process's slot.)
+void unwatch_proc(int32_t pid);
 // event_state for a batch of knotes in one hold of the process table lock, so a watcher
 // scanning its EVFILT_PROC knotes after a process event takes that lock once, not once a
 // knote. `pid`, `watch` and `status` are event_state's arguments (status kept when nothing

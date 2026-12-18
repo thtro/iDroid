@@ -89,6 +89,19 @@ void signal_posts_all(int32_t pid, uint32_t (&out)[32]) {
   out[0] = 0;
   for (int s = 1; s < 32; ++s) out[s] = signal_posts(pid, s);
 }
+// Registration subscribes this process's watcher to the target and reads its state at once.
+// As the process table's bit, a subscription is set once however many knotes name the pid;
+// kevent drops it with the last of them (counted, with any for a pid never subscribed).
+static std::atomic<int> g_proc_sub{0}, g_unwatches{0}, g_bad_unwatches{0};
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch** watch) {
+  if (!event_state(pid, execs, forks, exited, status, watch)) return false;
+  g_proc_sub.store(1);
+  return true;
+}
+void unwatch_proc(int32_t pid) {
+  g_unwatches.fetch_add(1);
+  if (pid != 101 || !g_proc_sub.exchange(0)) g_bad_unwatches.fetch_add(1);
+}
 bool poll_children() { return false; }
 }  // namespace proc
 
@@ -230,6 +243,8 @@ int main() {
     if (u == 200) errs += add(1, -6, 0x1) != 0;  // SIGHUP
   }
   check(!errs && proc::g_watched.load() == 1, "unrelated knotes and three watches register");
+  check(proc::g_proc_sub.load() == 1 && !proc::g_unwatches.load(),
+        "an EVFILT_PROC subscribes this process's watcher to its pid");
   // Unrelated knotes on both sides of the watches come and go.
   for (int u = 50; u < 250; u += 2) errs += add(1000 + u, -10, 0x2) != 0;
   check(!errs, "unrelated knotes delete");
@@ -274,7 +289,24 @@ int main() {
   check(got.v0 == 1 && evs[0].filter == -5 && proc::g_sig_reads.load() == sig0 &&
             proc::g_state_reads.load() > st0,
         "an EVFILT_PROC alone fires without signal snapshots");
+  // Another kqueue's knote on the same pid keeps the subscription when this one goes; the
+  // last of them drops it, once.
+  const auto kq2_res = kevent::kqueue_create();
+  Kevent64 change2{};
+  change2.ident = 101;
+  change2.filter = -5;
+  change2.flags = 0x1;
+  change2.fflags = 0x20000000;
+  uint64_t args_add2[8] = {kq2_res.v0, reinterpret_cast<uint64_t>(&change2), 1, reinterpret_cast<uint64_t>(&event), 0, 0,
+                           reinterpret_cast<uint64_t>(&none), 0};
+  errs += kq2_res.err != 0 || kevent::kevent(ctx, 369, args_add2).err != 0;
   errs += add(101, -5, 0x2) != 0;
+  check(!errs && proc::g_proc_sub.load() == 1 && !proc::g_unwatches.load(),
+        "another EVFILT_PROC on the pid keeps the subscription");
+  change2.flags = 0x2;
+  errs += kevent::kevent(ctx, 369, args_add2).err != 0;
+  check(!errs && !proc::g_proc_sub.load() && proc::g_unwatches.load() == 1 && !proc::g_bad_unwatches.load(),
+        "the last EVFILT_PROC on the pid drops the subscription");
   sleep_ms(50);
   st0 = proc::g_state_reads.load();
   ++proc::g_execs;

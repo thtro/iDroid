@@ -776,7 +776,17 @@ void pw_remove(int i) {
   else g_pw_tail = prev;
   k.pw_prev = k.pw_next = 0;
   k.pw_listed = false;
-  if (k.kev.filter == EVFILT_SIGNAL) --g_pw_signals;
+  if (k.kev.filter == EVFILT_SIGNAL) {
+    --g_pw_signals;
+    return;
+  }
+  // The last EVFILT_PROC knote of this process on its pid: the target's events stop waking
+  // this process's watcher (proc::watch_proc subscribed it at registration).
+  for (uint16_t cur = g_pw_head; cur; cur = g_knotes[cur - 1].pw_next) {
+    const Knote& o = g_knotes[cur - 1];
+    if (o.kev.filter == EVFILT_PROC && o.kev.ident == k.kev.ident) return;
+  }
+  proc::unwatch_proc(static_cast<int32_t>(k.kev.ident));
 }
 
 void detach_knote(int i) {
@@ -1035,7 +1045,8 @@ void* proc_main(void*) {
   if (!w) return nullptr;
   while (true) {
     uint32_t seq = w->load();
-    // The parent's observer publishes confirmed exits to this event word.
+    // The parent's observer publishes confirmed exits to the word of each process that
+    // watches the child (and to pid 1's).
     {
       KevHold h;
       proc_scan();
@@ -1297,7 +1308,8 @@ int apply(int kq, const Kev& c) {
         uint32_t execs, forks;
         bool exited;
         int32_t status;
-        if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
+        // Reads its state and subscribes this process's watcher to it in one step.
+        if (!proc::watch_proc(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
           detach_knote(i);
           return d::ESRCH_;
         }
@@ -2305,12 +2317,14 @@ static void reset_queues(bool exec) {
     if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
   // The host epoll instance survives exec. Detach this image's watches
   // before discarding the tables. A fork child must leave its parent's
-  // watches alone and only close the inherited duplicates below.
+  // watches alone and only close the inherited duplicates below (its own
+  // process slot follows nothing yet: proc::reset_watch_slot).
   if (exec) {
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used) continue;
       if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
+      if (k.pw_listed && k.kev.filter == EVFILT_PROC) proc::unwatch_proc(static_cast<int32_t>(k.kev.ident));
       if (k.in_epoll) epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(k.kev.ident), nullptr);
       if (k.edge_fd >= 0) unwatch_edge(k);
     }
