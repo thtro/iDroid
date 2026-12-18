@@ -3,8 +3,11 @@
 # SSH is an executable wrapper connecting to the logged-in guest.
 set -eu
 : "${SSH:?set SSH to your guest SSH wrapper}"
-mkdir -p build
+cd "$(dirname "$0")/../.."
+. gpu/perf/s11-root.sh
+s11_build
 gpu=$(adb shell pidof libgpuhost.so)
+[[ $gpu =~ ^[0-9]+$ ]] || { echo "Expected one running GPU host" >&2; exit 1; }
 log() { adb shell run-as dev.idroid.panel cat files/mac/gpu-host.log; }
 for mode in "$@"; do
   adb shell dumpsys activity activities | grep topResumedActivity | grep -q dev.idroid.panel || exit 1
@@ -15,13 +18,13 @@ for mode in "$@"; do
     [[ $ws =~ ^[0-9]+$ ]] || exit 1
     flag=boost
     if [[ $mode == auto ]]; then flag=auto; fi
-    adb shell su -c "/data/local/tmp/idroid-sched $ws $flag" & windowjob=$!
+    s11_sched "$ws" "$flag" & windowjob=$!
   else
     windowjob=
   fi
   case $mode in
-    both) adb shell su -c "/data/local/tmp/idroid-sched $gpu boost" & job=$! ;;
-    big|boost) adb shell su -c "/data/local/tmp/idroid-sched $gpu $mode" & job=$! ;;
+    both) s11_sched "$gpu" boost & job=$! ;;
+    big|boost) s11_sched "$gpu" "$mode" & job=$! ;;
     auto|ws|base) job= ;;
     *) exit 2 ;;
   esac
