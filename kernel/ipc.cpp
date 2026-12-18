@@ -2074,7 +2074,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left))
+      shm::wait(&waitp_ptr->seq, seq, left);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }

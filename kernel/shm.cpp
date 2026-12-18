@@ -345,6 +345,68 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
   return wait_raw(w, expect, timeout_ns, interrupted);
 }
 
+uint32_t g_spin_cap_us = 200;
+
+bool SpinBudget::watch() {
+  if (found >= kWatchMin) return true;
+  if (++skip < (1u << backoff)) return false;
+  skip = 0;
+  return true;
+}
+
+void SpinBudget::watched(bool hit) {
+  found = static_cast<uint16_t>(found + (((hit ? 256 : 0) - static_cast<int>(found)) >> 4));
+  if (hit) backoff = 0;
+  else if (backoff < kMaxBackoff) ++backoff;
+}
+
+namespace {
+
+// A few objects per thread (a client's reply port, its run loop's port set); another object
+// that hashes to the same slot starts over.
+struct SpinSlot {
+  uint64_t tag;
+  SpinBudget budget;
+};
+thread_local SpinSlot t_spin[8];
+
+}  // namespace
+
+bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint32_t expect,
+                     int64_t* timeout_ns) {
+  const uint32_t cap = g_spin_cap_us;
+  // Never with an shm::Lock held (or inside a QuiesceGuard): an exiting sibling waits for those.
+  if (!cap || t_lock_depth || (timeout_ns && *timeout_ns == 0)) return false;
+  const uint64_t tag = static_cast<uint64_t>(site) << 32 | key;
+  SpinSlot& slot = t_spin[(key * 0x9e3779b1u + static_cast<uint32_t>(site)) >> 29];
+  if (slot.tag != tag) slot = {tag, {}};
+  if (!slot.budget.watch()) return false;
+  static const uint64_t kPerUs = [] {
+    uint64_t r = tick_rate() / 1000000;
+    return r ? r : 1;
+  }();
+  uint64_t limit = cap * kPerUs;
+  if (timeout_ns && *timeout_ns > 0 && static_cast<uint64_t>(*timeout_ns) < cap * 1000ull)
+    limit = static_cast<uint64_t>(*timeout_ns) * kPerUs / 1000;
+  const uint32_t signals = t_signals.load(std::memory_order_relaxed);
+  const uint64_t t0 = ticks();
+  uint64_t spent;
+  do {
+    if (w->load(std::memory_order_acquire) != expect) {
+      slot.budget.watched(true);
+      return true;
+    }
+    if (t_signals.load(std::memory_order_relaxed) != signals) return true;
+    asm volatile("yield");
+  } while ((spent = ticks() - t0) < limit);
+  slot.budget.watched(false);
+  if (timeout_ns && *timeout_ns > 0) {
+    const int64_t ns = static_cast<int64_t>(spent / kPerUs * 1000);
+    *timeout_ns = *timeout_ns > ns ? *timeout_ns - ns : 0;
+  }
+  return false;
+}
+
 void init() {
   // Arena reclamation follows host pages, independently of the guest granule.
   const long page = sysconf(_SC_PAGESIZE);

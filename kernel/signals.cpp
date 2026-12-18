@@ -42,6 +42,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
 #include "sigpending.h"
 #include "threads.h"
 #include "trap.h"
@@ -1739,16 +1740,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
     // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
-    if (th) {
-      if (vm::in_guest(pc)) {
-        stop_if_suspended(th, uc);
-      } else if (sig == kTerminateSignal) {
-        if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
-          const int saved = errno;
-          word->fetch_add(1, std::memory_order_release);
-          syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
-          errno = saved;
-        }
+    if (th && vm::in_guest(pc)) {
+      stop_if_suspended(th, uc);
+    } else if (sig == kTerminateSignal) {
+      shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // ends a watch as it does a futex wait
+      if (auto* word = th ? __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE) : nullptr) {
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
       }
     }
     return;
@@ -1779,6 +1779,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
+    shm::t_signals.fetch_add(1, std::memory_order_relaxed);  // in the kernel: ends a watch (shm::spin_for_change) as it would a futex wait
     if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
         !g_sigchld_caught.load(std::memory_order_acquire)) {
       return;
