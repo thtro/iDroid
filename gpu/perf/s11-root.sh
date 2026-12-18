@@ -36,5 +36,5 @@ s11_sched() {
 'cat >"$d/s11-sched" || exit 1; '\
 '[ "$(sha256sum "$d/s11-sched" | cut -d " " -f 1)" = '"$S11_SHA"' ] || { echo "s11-sched checksum mismatch" >&2; exit 1; }; '\
 'chmod 700 "$d/s11-sched" && "$d/s11-sched" '"$*"
-  adb exec-in "su -c '$root'" <build/s11-sched
+  adb shell -T "su -c '$root'" <build/s11-sched
 }
