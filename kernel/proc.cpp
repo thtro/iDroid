@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -258,9 +259,15 @@ Proc& self() { return g->procs[g_self]; }
 // watcher loads its word before it reads the table under the lock, so it either sees the
 // new state or finds its word changed and does not sleep. A slot reused before the wake
 // goes out gets a spurious wakeup, which its watcher tolerates.
+//
+// From the bump to the end of the send, the thread stays counted in this process's exit
+// quiescence (shm::QuiesceGuard, as ipc's deferred wakes): otherwise a sibling thread that
+// begins this process's exit parks it on its unlock of g->lock, between the two, and a
+// watcher already asleep on a bumped word never gets the wake (no other event wakes it).
 struct Wakes {
   uint64_t slots[kMaxProcs / 64] = {};
   bool bumped = false;
+  std::optional<shm::QuiesceGuard> quiesce;
   void add(const Proc& p) {
     const int s = static_cast<int>(&p - g->procs);
     slots[s / 64] |= 1ull << (s % 64);
@@ -268,21 +275,24 @@ struct Wakes {
   void add_watchers(const Proc& p) {
     for (int i = 0; i < kMaxProcs / 64; ++i) slots[i] |= p.watchers[i];
   }
-  // Under g->lock.
+  // Under g->lock (so entering the guard here never parks).
   void bump() {
+    if (!quiesce) quiesce.emplace();
     bumped = true;
     g->events.fetch_add(1);
     for (int i = 0; i < kMaxProcs / 64; ++i)
       for (uint64_t m = slots[i]; m; m &= m - 1)
         g->procs[i * 64 + __builtin_ctzll(m)].wake_seq.fetch_add(1);
   }
-  // After releasing g->lock.
-  void send() const {
+  // After releasing g->lock. A sibling's exit may park this thread only once it returns.
+  void send() {
     if (!bumped) return;
     shm::futex_wake_all(&g->events);
     for (int i = 0; i < kMaxProcs / 64; ++i)
       for (uint64_t m = slots[i]; m; m &= m - 1)
         shm::futex_wake_all(&g->procs[i * 64 + __builtin_ctzll(m)].wake_seq);
+    bumped = false;
+    quiesce.reset();
   }
 };
 

@@ -4,6 +4,12 @@
 // Include proc.cpp to set up that state without racing a real fork.
 #include "../../kernel/proc.cpp"
 
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+
+#include <new>
+
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
 }
@@ -227,5 +233,56 @@ int main() {
     return 1;
   }
   puts("ok group kill wakes the parent's observer");
+
+  // A deferred wake survives another thread beginning the poster's exit. The poster bumps a
+  // sleeping watcher's word under the lock (as post_signal does) while a sibling thread
+  // quiesces the process to exit: the unlock must not park it before it sends the wake.
+  void* mem = mmap(nullptr, sizeof(p::Table), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) {
+    fprintf(stderr, "shared table: %s\n", strerror(errno));
+    return 1;
+  }
+  p::g = new (mem) p::Table{};
+  auto& watched_proc = p::g->procs[3];
+  watched_proc.used = true;
+  watched_proc.pid = 30;
+  watched_proc.sig_watched = true;
+  const uint32_t seq = watched_proc.wake_seq.load();
+  fflush(nullptr);
+  pid_t poster = fork();
+  if (poster < 0) return 1;
+  if (poster == 0) {
+    idroid::shm::reset_after_fork();
+    static std::atomic<bool> bumped{false};
+    pthread_t th;
+    auto post = [](void*) -> void* {
+      usleep(100 * 1000);  // the watcher (this test's parent) is asleep by now
+      p::Wakes w;
+      {
+        idroid::shm::Hold h(p::g->lock);
+        p::Proc& t = *p::by_pid(30);
+        t.sig_posted[15]++;
+        w.add(t);
+        w.bump();
+        bumped.store(true);
+        usleep(20 * 1000);  // the main thread begins this process's exit meanwhile
+      }
+      w.send();
+      return nullptr;
+    };
+    if (pthread_create(&th, nullptr, post, nullptr)) _exit(2);
+    while (!bumped.load()) usleep(100);
+    idroid::shm::quiesce_others();
+    _exit(0);
+  }
+  const bool woken = idroid::shm::wait_raw(&watched_proc.wake_seq, seq, 2000LL * 1000 * 1000);
+  int poster_status = -1;
+  waitpid(poster, &poster_status, 0);
+  if (!woken || watched_proc.wake_seq.load() != seq + 1 || watched_proc.sig_posted[15] != 1 ||
+      !WIFEXITED(poster_status) || WEXITSTATUS(poster_status)) {
+    fprintf(stderr, "deferred wake across a sibling's exit: woken=%d status=%#x\n", woken, poster_status);
+    return 1;
+  }
+  puts("ok a deferred watcher wake survives a sibling thread's exit");
   return 0;
 }
