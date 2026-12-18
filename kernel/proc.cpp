@@ -2385,12 +2385,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         p.host_pid = host;
         kevent::watch_processes();
         published.add_watchers(p);
-        published.add(self());
         published.bump();
       }
     }
-    // Notify kevent watchers of publication: the child's and this process's own. The
-    // parent's child observer has a separate wake below, after process group setup.
+    // Notify kevent watchers of publication (the child's, and pid 1's as for every event).
+    // The parent's child observer has a separate wake below, after process group setup.
     published.send();
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
