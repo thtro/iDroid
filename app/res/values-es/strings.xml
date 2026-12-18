@@ -308,7 +308,7 @@
     <string name="settings_turnip_ubwc">UBWC activado</string>
     <string name="settings_turnip_sysmem">Alternativa Sysmem</string>
     <string name="settings_dynamic_passes">Renderizado dinámico</string>
-    <string name="settings_dynamic_passes_detail">Desactivado de forma predeterminada. Pruébalo si aparecen marcos negros alrededor de las capas translúcidas, como en la Galaxy Tab S11 (Mali-G925). Suele reducir la tasa de fotogramas y no cambia nada en las GPU que ya renderizan así.</string>
+    <string name="settings_dynamic_passes_detail">Desactivado de forma predeterminada. Pruébalo si aparecen marcos negros alrededor de las capas translúcidas, como en la Galaxy Tab S11 (Mali-G925). Según la GPU, puede subir o bajar la tasa de fotogramas, y no cambia nada en las GPU que ya renderizan así.</string>
     <string name="settings_performance">Indicador de rendimiento</string>
     <string name="settings_performance_detail">Fotogramas por segundo entregados, frecuencia de la pantalla y objetivo del sistema invitado</string>
     <string name="settings_feedback">Informar de un problema</string>

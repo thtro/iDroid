@@ -306,7 +306,7 @@
     <string name="settings_turnip_ubwc">启用 UBWC</string>
     <string name="settings_turnip_sysmem">系统内存回退模式</string>
     <string name="settings_dynamic_passes">动态渲染</string>
-    <string name="settings_dynamic_passes_detail">默认关闭。如果半透明图层周围出现黑框（例如 Galaxy Tab S11 / Mali-G925），可以尝试开启。通常会降低帧率；对本来就以这种方式渲染的 GPU 没有影响。</string>
+    <string name="settings_dynamic_passes_detail">默认关闭。如果半透明图层周围出现黑框（例如 Galaxy Tab S11 / Mali-G925），可以尝试开启。可能提高也可能降低帧率，取决于 GPU；对本来就以这种方式渲染的 GPU 没有影响。</string>
     <string name="settings_performance">性能浮层</string>
     <string name="settings_performance_detail">显示交付帧率、屏幕刷新率和 iOS 请求帧率</string>
     <string name="settings_feedback">反馈问题</string>

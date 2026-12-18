@@ -291,7 +291,7 @@
     <string name="settings_turnip_ubwc">UBWC вкл.</string>
     <string name="settings_turnip_sysmem">Резервный режим (Sysmem)</string>
     <string name="settings_dynamic_passes">Динамический рендеринг</string>
-    <string name="settings_dynamic_passes_detail">По умолчанию выключено. Попробуйте, если вокруг полупрозрачных слоёв появляются чёрные рамки, как на Galaxy Tab S11 (Mali-G925). Обычно снижает частоту кадров и ничего не меняет на GPU, которые уже рисуют так.</string>
+    <string name="settings_dynamic_passes_detail">По умолчанию выключено. Попробуйте, если вокруг полупрозрачных слоёв появляются чёрные рамки, как на Galaxy Tab S11 (Mali-G925). В зависимости от GPU может повысить или снизить частоту кадров и ничего не меняет на GPU, которые уже рисуют так.</string>
     <string name="settings_sileo">Sileo и rootless-окружение</string>
     <string name="settings_sileo_detail">Скачать и установить инструменты Procursus CLI, dpkg/apt и Sileo в /var/jb</string>
     <string name="settings_sileo_confirm">Включить Sileo?</string>
