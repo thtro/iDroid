@@ -94,5 +94,60 @@ int main() {
     return 1;
   }
   puts("ok reserved and published child signals");
+
+  // A kevent watcher reads its EVFILT_PROC targets in one batch (one lock hold per process
+  // event, not one a knote): the batch must agree with event_state for each pid, including
+  // an exited child and a pid that is gone (its status then from the knote's exit watch),
+  // and leave the lock free.
+  child.execs = 3;
+  child.forks = 5;
+  auto& dead = table.procs[2];
+  dead.used = true;
+  dead.pid = 7;
+  dead.exited = true;
+  dead.status = 0x0100;
+  dead.forks = 1;
+  p::ExitWatch gone_watch{nullptr, 1, 99, 0x0900};
+  const int32_t pids[] = {2, 99, 7, 1, 2};
+  p::EventState st[5];
+  for (int i = 0; i < 5; ++i) st[i] = {pids[i], &gone_watch, 0xdead, 0xdead, -1, true, true};
+  p::event_states(st, 5);
+  for (int i = 0; i < 5; ++i) {
+    uint32_t execs = 0, forks = 0;
+    bool exited = false;
+    int32_t status = -1;
+    p::ExitWatch* w = &gone_watch;
+    bool found = p::event_state(pids[i], &execs, &forks, &exited, &status, &w);
+    if (st[i].found != found || st[i].status != status || st[i].watch != w ||
+        (found && (st[i].execs != execs || st[i].forks != forks || st[i].exited != exited))) {
+      fprintf(stderr, "event_states[%d] pid %d disagrees with event_state\n", i, pids[i]);
+      return 1;
+    }
+  }
+  if (st[1].found || st[1].status != 0x0900 || !st[2].exited || st[2].status != 0x0100 ||
+      st[0].execs != 3 || st[4].forks != 5 || table.lock.s_.load()) {
+    fprintf(stderr, "event_states batch wrong or lock held\n");
+    return 1;
+  }
+  p::event_states(nullptr, 0);  // no EVFILT_PROC knotes: nothing read
+
+  // EVFILT_SIGNAL: every count of a process in one read, matching signal_posts.
+  dead.sig_posted[9] = 4;
+  dead.sig_posted[31] = 2;
+  uint32_t posts[32];
+  for (auto& n : posts) n = 0xdead;
+  p::signal_posts_all(7, posts);
+  for (int s = 0; s < 32; ++s)
+    if (posts[s] != (s ? p::signal_posts(7, s) : 0u)) {
+      fprintf(stderr, "signal_posts_all[%d] = %u\n", s, posts[s]);
+      return 1;
+    }
+  p::signal_posts_all(99, posts);
+  for (uint32_t n : posts)
+    if (n || table.lock.s_.load()) {
+      fprintf(stderr, "signal_posts_all of a gone pid not zero\n");
+      return 1;
+    }
+  puts("ok batched process event reads");
   return 0;
 }

@@ -620,6 +620,15 @@ Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+  if (!g) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return;
+  for (int s = 1; s < 32; ++s) out[s] = p->sig_posted[s];
+}
+
 // Called with the process lock held.
 static void remove_helper(Helper** link) {
   Helper* h = *link;
@@ -678,9 +687,9 @@ void unwatch_exit(ExitWatch* watch) {
   }
 }
 
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
-                 ExitWatch** watch) {
-  shm::Hold h(g->lock);
+// event_state's lookup, under g->lock. Returns the process, if there is one.
+Proc* event_state_locked(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                         ExitWatch** watch) {
   Proc* p = by_pid(pid);
   if (!p) {
     if (watch && *watch) {
@@ -689,7 +698,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
       for (const auto& retired : g->procs)
         if (retired.cleanup_pending && retired.pid == pid) { *status = retired.status; break; }
     }
-    return false;
+    return nullptr;
   }
   if (watch && !*watch) {
     *watch = shm::make<ExitWatch>();
@@ -700,7 +709,22 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
   *forks = p->forks;
   *exited = p->exited;
   *status = p->status;
-  return true;
+  return p;
+}
+
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch) {
+  shm::Hold h(g->lock);
+  return event_state_locked(pid, execs, forks, exited, status, watch) != nullptr;
+}
+
+void event_states(EventState* st, int n) {
+  if (n <= 0) return;
+  shm::Hold h(g->lock);
+  for (int i = 0; i < n; ++i) {
+    EventState& e = st[i];
+    e.found = event_state_locked(e.pid, &e.execs, &e.forks, &e.exited, &e.status, &e.watch) != nullptr;
+  }
 }
 
 int task_of_pid(int32_t pid) {

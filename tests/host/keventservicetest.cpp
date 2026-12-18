@@ -262,6 +262,11 @@ void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
+// The process watcher's batched reads (it never runs here).
+void event_states(EventState*, int) {}
+void signal_posts_all(int32_t, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+}
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}

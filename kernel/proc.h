@@ -38,6 +38,18 @@ void unwatch_exit(ExitWatch* watch);
 // handle until detach. After collection, false still returns its exit status.
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch = nullptr);
+// event_state for a batch of knotes in one hold of the process table lock, so a watcher
+// scanning its EVFILT_PROC knotes after a process event takes that lock once, not once a
+// knote. `pid`, `watch` and `status` are event_state's arguments (status kept when nothing
+// is known); the rest are its results, `found` its return value.
+struct EventState {
+  int32_t pid;
+  ExitWatch* watch;
+  uint32_t execs, forks;
+  int32_t status;
+  bool found, exited;
+};
+void event_states(EventState* st, int n);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
@@ -45,6 +57,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // be called while it is held: post after releasing it.
 void post_signal(int32_t pid, int dsig);
 uint32_t signal_posts(int32_t pid, int dsig);
+// signal_posts of every signal number to `pid` in one lock hold (out[0] is 0).
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]);
 // Whether this process has an EVFILT_SIGNAL watch (a posted signal then wakes its watcher).
 void set_signal_watched(bool on);
 // Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
