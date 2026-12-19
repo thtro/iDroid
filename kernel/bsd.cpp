@@ -1416,8 +1416,15 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
+    // A number the guest names is below fileport::kPrivate, where ikernel's own begin: an exec
+    // closes the guest's close-on-exec descriptors there (close_on_exec), and a number above
+    // could name one of ikernel's. Past the table an F_DUPFD is EINVAL (XNU fcntl), a dup2
+    // EBADF. (A guest that fills the table is numbered above by the host, as before.)
+    case 0:
+      if (static_cast<int>(arg) >= fileport::kPrivate) return Sys::fail(d::EINVAL_);
+      return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     case 67: {
+      if (static_cast<int>(arg) >= fileport::kPrivate) return Sys::fail(d::EINVAL_);
       int copy;
       {
         Hold hold(g_pipe_exec_lock);
@@ -3162,6 +3169,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
+      // Past the table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.
+      if (to >= fileport::kPrivate) return Sys::fail(d::EBADF_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
@@ -3178,6 +3187,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
+      if (to >= fileport::kPrivate) return Sys::fail(d::EBADF_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
