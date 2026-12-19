@@ -25,6 +25,10 @@ cloexec default 1: closed
 cloexec default 2: closed
 cloexec default 3: open, close-on-exec 0
 cloexec default 4: open, close-on-exec 0
+setrlimit 1024: 0
+dup2 to 2500: -1 errno 9
+F_DUPFD_CLOEXEC from 2500: -1 errno 22
+F_DUPFD from 2500: -1 errno 22
 parent after: 1 1
 spawn waiter: 0
 read after exec: 0

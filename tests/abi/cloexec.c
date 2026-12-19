@@ -7,6 +7,7 @@
 // only what the actions name stays. A program that forks and execs a helper waits for EOF
 // on a close-on-exec pipe to learn that the exec happened (Rust's Command, OpenCode's
 // sidecar): a pipe kept open hangs it.
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
@@ -14,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,11 +27,17 @@ extern char** environ;
 static char g_self[1024];
 
 // In the new image: one record per descriptor named after the label, "closed" or "open"
-// with its close-on-exec flag.
+// with its close-on-exec flag. Each comes as "fd:dev:ino", the file the parent had there: a
+// number the new image's own start-up took again (a logging socket) is not the parent's.
 static int report(int argc, char** argv) {
   for (int i = 3; i < argc; ++i) {
-    int fd = atoi(argv[i]);
+    int fd = 0;
+    long long dev = 0, ino = 0;
+    sscanf(argv[i], "%d:%lld:%lld", &fd, &dev, &ino);
     int fl = fcntl(fd, F_GETFD);
+    struct stat st;
+    if (fl >= 0 && ino && (fstat(fd, &st) || st.st_dev != dev || (long long)st.st_ino != ino))
+      fl = -1;
     char key[96];
     snprintf(key, sizeof key, "%s %d", argv[2], i - 3);
     if (fl < 0) REC(key, "closed");
@@ -37,12 +46,14 @@ static int report(int argc, char** argv) {
   return 0;
 }
 
-static void args_for(char** args, char bufs[][16], const char* label, const int* fds, int n) {
+static void args_for(char** args, char bufs[][64], const char* label, const int* fds, int n) {
   args[0] = g_self;
   args[1] = "report";
   args[2] = (char*)label;
   for (int i = 0; i < n; ++i) {
-    snprintf(bufs[i], 16, "%d", fds[i]);
+    struct stat st;
+    if (fstat(fds[i], &st)) memset(&st, 0, sizeof st);  // opened by the spawn: not checked
+    snprintf(bufs[i], 64, "%d:%lld:%lld", fds[i], (long long)st.st_dev, (long long)st.st_ino);
     args[3 + i] = bufs[i];
   }
   args[3 + n] = NULL;
@@ -50,7 +61,7 @@ static void args_for(char** args, char bufs[][16], const char* label, const int*
 
 static void fork_exec(const char* label, const int* fds, int n) {
   char* args[12];
-  char bufs[8][16];
+  char bufs[8][64];
   args_for(args, bufs, label, fds, n);
   fflush(stdout);
   pid_t pid = fork();
@@ -66,7 +77,7 @@ static void fork_exec(const char* label, const int* fds, int n) {
 static void spawn(const char* label, const int* fds, int n, posix_spawn_file_actions_t* fa,
                   posix_spawnattr_t* attr) {
   char* args[12];
-  char bufs[8][16];
+  char bufs[8][64];
   args_for(args, bufs, label, fds, n);
   fflush(stdout);
   pid_t pid;
@@ -132,6 +143,25 @@ int main(int argc, char** argv) {
   spawn("cloexec default", defaults, 5, &fa, &attr);
   posix_spawn_file_actions_destroy(&fa);
   posix_spawnattr_destroy(&attr);
+
+  // No descriptor past the table: a dup2 there is EBADF, an F_DUPFD from there EINVAL. Under
+  // a limit of 1024 on XNU; ikernel's table ends below its own descriptors, at 2000, where a
+  // close-on-exec one would be missed by the exec.
+  struct rlimit nofile = {1024, 0};
+  struct rlimit was;
+  getrlimit(RLIMIT_NOFILE, &was);
+  nofile.rlim_max = was.rlim_max;
+  REC("setrlimit 1024", "%d", setrlimit(RLIMIT_NOFILE, &nofile));
+  errno = 0;
+  int r = dup2(byfcntl, 2500);
+  REC("dup2 to 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
+  errno = 0;
+  r = fcntl(byfcntl, F_DUPFD_CLOEXEC, 2500);
+  REC("F_DUPFD_CLOEXEC from 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
+  errno = 0;
+  r = fcntl(byfcntl, F_DUPFD, 2500);
+  REC("F_DUPFD from 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
+  setrlimit(RLIMIT_NOFILE, &was);
 
   // The parent's ends stay as they were.
   REC("parent after", "%d %d", fcntl(byfcntl, F_GETFD), fcntl(p[1], F_GETFD));
