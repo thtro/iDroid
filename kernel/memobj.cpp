@@ -45,15 +45,20 @@ struct Entry {
   bool used;
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
   int32_t owner;   // host pid of the process that made it
-  int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
   int32_t backing; // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: owns mem-<i>
   uint64_t base;   // byte offset into backing's file (0 when backing == 0)
-  uint64_t size;
+  uint64_t size;   // logical object size
+  std::atomic<uint64_t> file_size;  // backing file length when backing == 0 (monotonic while live)
+  std::atomic<uint64_t> ref_state;  // low 32 bits: port refs; high 32 bits: file_size sequence
   Ledger ledger;   // what mach_memory_entry_ownership may give away (memobj.h)
   uint32_t gen;    // slot generation; incremented on reuse/free for lock-free collect()
 };
 
 constexpr int kEntries = 4096;
+constexpr int32_t kCollectMin = 1024;
+constexpr int32_t kDeadCollectStep = 64;
+constexpr int64_t kDeadBytesCollectStep = 32ll << 20;
+constexpr uint64_t kSizeSeqStep = uint64_t{1} << 32;
 constexpr int kRemoteMaps = 512;
 constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 constexpr uint64_t kRemoteHi = 0x4f0000000ull;
@@ -76,9 +81,13 @@ struct RemoteMap {
 
 struct Table {
   shm::Lock lock;
-  int32_t used;        // entries in use
-  int32_t collect_at;  // collect when `used` reaches this
+  std::atomic<int32_t> used;                   // entries in use
+  std::atomic<int32_t> collect_at;             // collect when `used` reaches this
+  std::atomic<int32_t> dead_entries;           // used entries with ports == 0
+  std::atomic<int32_t> dead_collect_at;        // collect when `dead_entries` reaches this
   int32_t collect_owner_pid;
+  std::atomic<int64_t> dead_bytes;             // backing bytes of backing == 0 entries with ports == 0
+  std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
   uint64_t collect_token;
   uint64_t remote_cursor;
@@ -266,7 +275,12 @@ void ensure_table() {
   static bool done = false;
   if (done) return;
   done = true;
-  if (!g) g = shm::make<Table>();
+  if (!g) {
+    g = shm::make<Table>();
+    g->collect_at.store(kCollectMin, std::memory_order_relaxed);
+    g->dead_collect_at.store(kDeadCollectStep, std::memory_order_relaxed);
+    g->dead_bytes_collect_at.store(kDeadBytesCollectStep, std::memory_order_relaxed);
+  }
 }
 
 // Entries live in files beside the guest root, so every process can open them by name
@@ -275,12 +289,33 @@ void file_of(int i, char* out, size_t cap) {
   path::format_shm_mem(out, cap, path::shm_dir(), i);
 }
 
+inline uint32_t entry_ports(uint64_t ref_state) {
+  return static_cast<uint32_t>(ref_state);
+}
+
+inline uint32_t entry_ports_acquire(const Entry& e) {
+  return entry_ports(e.ref_state.load(std::memory_order_acquire));
+}
+
+struct EntrySnapshot {
+  bool used;
+  bool immutable;
+  int32_t backing;
+  uint64_t base;
+  uint64_t size;
+};
+
+EntrySnapshot snapshot_entry_locked(int i) {
+  const Entry& e = g->entries[i];
+  return {e.used, e.immutable, e.backing, e.base, e.size};
+}
+
 // An fd for entry i in this process.
 int fd_for(int i, bool rdonly = false) {
-  Entry e;
+  EntrySnapshot e{};
   {
     shm::Hold h(g->lock);
-    e = g->entries[i];
+    e = snapshot_entry_locked(i);
   }
   if (!e.used) return -1;
   int file_id = e.backing > 0 ? e.backing : i;
@@ -291,31 +326,172 @@ int fd_for(int i, bool rdonly = false) {
   return fd;
 }
 
+// Lock held; caller verified g->entries[i].used.
+void add_ref_locked(int i) {
+  Entry& e = g->entries[i];
+  const uint64_t prev = e.ref_state.fetch_add(1, std::memory_order_acq_rel);
+  if (entry_ports(prev) == 0) {
+    if (e.backing == 0) {
+      const int64_t fsize = static_cast<int64_t>(e.file_size.load(std::memory_order_relaxed));
+      g->dead_bytes.fetch_sub(fsize, std::memory_order_acq_rel);
+    }
+    g->dead_entries.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  ++e.gen;
+}
+
+// Lock-free and async-signal-safe (called from port_gone under ipc::g->lock and from
+// on_remote_fault in SIGSEGV context).
+void drop_ref(int i) {
+  if (!g || i <= 0 || i >= kEntries) return;
+  Entry& e = g->entries[i];
+  // Holding a live ref (ports >= 1) keeps this slot from being freed or reused,
+  // so backing does not change while the loop runs.
+  const bool owns_file = e.backing == 0;
+  uint64_t state = e.ref_state.load(std::memory_order_acquire);
+  for (;;) {
+    const uint32_t ports = entry_ports(state);
+    if (ports == 0) return;
+    if (ports > 1) {
+      if (e.ref_state.compare_exchange_weak(state, state - 1, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        return;
+      }
+      continue;
+    }
+    // Pre-add before publishing ports == 0 so add_ref_locked/free_entry can never
+    // subtract first and make dead_entries/dead_bytes transiently negative.
+    // Concurrent growth holds a pin and bumps the high sequence bits, forcing a CAS
+    // failure and rollback instead of publishing a stale file_size.
+    const int64_t fsize = owns_file ? static_cast<int64_t>(e.file_size.load(std::memory_order_acquire)) : 0;
+    g->dead_entries.fetch_add(1, std::memory_order_acq_rel);
+    if (owns_file) g->dead_bytes.fetch_add(fsize, std::memory_order_acq_rel);
+    if (e.ref_state.compare_exchange_strong(state, state - 1, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+      return;
+    }
+    if (owns_file) g->dead_bytes.fetch_sub(fsize, std::memory_order_acq_rel);
+    g->dead_entries.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+
+// Extends a root backing file when a mapping reaches past its current end.
+// Serializes the size check, ftruncate, and metadata update under g->lock so
+// concurrent growers cannot shrink a larger extension. Caller holds a live pin
+// on file_id (ports >= 1).
+void grow_backing_file(int fd, int file_id, uint64_t need_size) {
+  if (file_id <= 0 || file_id >= kEntries) return;
+  shm::Hold h(g->lock);
+  Entry& e = g->entries[file_id];
+  if (!e.used || e.backing != 0) return;
+  const uint64_t cur = e.file_size.load(std::memory_order_relaxed);
+  if (need_size <= cur) return;
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || st.st_size < 0) return;
+  uint64_t actual = static_cast<uint64_t>(st.st_size);
+  if (actual < need_size && need_size <= static_cast<uint64_t>(INT64_MAX)) {
+    int rc;
+    do {
+      rc = ftruncate(fd, static_cast<off_t>(need_size));
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) actual = need_size;
+  }
+  if (actual > cur) {
+    e.file_size.store(actual, std::memory_order_release);
+    e.ref_state.fetch_add(kSizeSeqStep, std::memory_order_acq_rel);
+  }
+}
+
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
 // Lock held.
 void free_entry(int i) {
-  int32_t b = g->entries[i].backing;
+  Entry& e = g->entries[i];
+  const int32_t b = e.backing;
+  const int64_t fsize = static_cast<int64_t>(e.file_size.load(std::memory_order_relaxed));
+  if (entry_ports_acquire(e) == 0) {
+    if (b == 0) g->dead_bytes.fetch_sub(fsize, std::memory_order_acq_rel);
+    g->dead_entries.fetch_sub(1, std::memory_order_acq_rel);
+  }
   if (b > 0 && b < kEntries) {
-    __atomic_sub_fetch(&g->entries[b].ports, 1, __ATOMIC_ACQ_REL);
+    drop_ref(b);
   } else {
     char p[path::kMax + 64];
     file_of(i, p, sizeof p);
     unlink(p);
   }
-  g->entries[i].used = false;
-  g->entries[i].backing = 0;
-  g->entries[i].base = 0;
-  ++g->entries[i].gen;
-  g->used--;
+  e.used = false;
+  e.backing = 0;
+  e.base = 0;
+  e.file_size.store(0, std::memory_order_relaxed);
+  e.ref_state.store(0, std::memory_order_relaxed);
+  ++e.gen;
+  g->used.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// Discards a newly allocated backing entry that was never mapped or handed out via a port.
+void discard_new_entry(int idx) {
+  shm::Hold h(g->lock);
+  free_entry(idx);
+}
+
+void init_thresholds_locked() {
+  if (g->collect_at.load(std::memory_order_relaxed) == 0)
+    g->collect_at.store(kCollectMin, std::memory_order_relaxed);
+  if (g->dead_collect_at.load(std::memory_order_relaxed) == 0)
+    g->dead_collect_at.store(kDeadCollectStep, std::memory_order_relaxed);
+  if (g->dead_bytes_collect_at.load(std::memory_order_relaxed) == 0)
+    g->dead_bytes_collect_at.store(kDeadBytesCollectStep, std::memory_order_relaxed);
+}
+
+bool threshold_reached_unlocked() {
+  const int32_t collect_at = g->collect_at.load(std::memory_order_relaxed);
+  const int32_t dead_at = g->dead_collect_at.load(std::memory_order_relaxed);
+  const int64_t dead_bytes_at = g->dead_bytes_collect_at.load(std::memory_order_relaxed);
+  return (collect_at > 0 && g->used.load(std::memory_order_relaxed) >= collect_at) ||
+         (dead_at > 0 && g->dead_entries.load(std::memory_order_relaxed) >= dead_at) ||
+         (dead_bytes_at > 0 && g->dead_bytes.load(std::memory_order_relaxed) >= dead_bytes_at);
+}
+
+bool threshold_reached_locked() {
+  init_thresholds_locked();
+  return threshold_reached_unlocked();
+}
+
+void finish_collect_locked(uint64_t claim_token, bool complete, const bool* examined,
+                           const uint32_t* cand_gen, int* used_out) {
+  int32_t baseline_dead = 0;
+  int64_t baseline_dead_bytes = 0;
+  // After a complete scan, only back off above surviving candidates this pass examined
+  // so entries that became unreferenced mid-scan still count toward the next trigger.
+  if (!complete || examined) {
+    for (int i = 1; i < kEntries; ++i) {
+      const Entry& e = g->entries[i];
+      if (!e.used || entry_ports_acquire(e) != 0) continue;
+      if (complete && (!examined[i] || e.backing != 0 || e.gen != cand_gen[i])) continue;
+      ++baseline_dead;
+      if (e.backing == 0) {
+        baseline_dead_bytes += static_cast<int64_t>(e.file_size.load(std::memory_order_relaxed));
+      }
+    }
+  }
+  const int32_t used = g->used.load(std::memory_order_relaxed);
+  // Next time when as many again have been made (a scan reads every process's maps),
+  // or when another batch of entries or backing bytes loses all ports.
+  int32_t next_collect = used * 2 < kCollectMin ? kCollectMin : used * 2;
+  if (next_collect > kEntries - 64) next_collect = kEntries - 64;
+  g->collect_at.store(next_collect, std::memory_order_relaxed);
+  g->dead_collect_at.store(baseline_dead + kDeadCollectStep, std::memory_order_relaxed);
+  g->dead_bytes_collect_at.store(baseline_dead_bytes + kDeadBytesCollectStep,
+                                 std::memory_order_relaxed);
+  if (claim_token != 0 && g->collect_token == claim_token) g->collect_owner_pid = 0;
+  *used_out = used;
 }
 
 bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
-  // Preserve the existing full scan for an initially empty snapshot.
-  const bool scan_all = remaining == 0;
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
-  for (int k = 0; k < n && complete && (scan_all || remaining); ++k) {
+  for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
     path::format_proc_pid(p, sizeof p, pids[k], "/maps");
     int fd = open(p, O_RDONLY | O_CLOEXEC);
@@ -334,47 +510,51 @@ bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
 // the global cross-process g->lock.
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
+  bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
+  int freed = 0;
+  int used = 0;
   size_t remaining = 0;
   {
     shm::Hold h(g->lock);
+    // Free unreferenced sub-range views first (they own no file and never appear in
+    // /proc/<pid>/maps) so their backing refs drop before snapshotting file candidates.
+    for (int i = 1; i < kEntries; ++i) {
+      if (g->entries[i].used && g->entries[i].backing > 0 &&
+          entry_ports_acquire(g->entries[i]) == 0) {
+        free_entry(i);
+        ++freed;
+      }
+    }
     for (int i = 1; i < kEntries; ++i) {
       if (g->entries[i].used && g->entries[i].backing == 0 &&
-          __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
+          entry_ports_acquire(g->entries[i]) == 0) {
         cand[i] = true;
+        examined[i] = true;
         cand_gen[i] = g->entries[i].gen;
         ++remaining;
       }
     }
+    if (remaining == 0) finish_collect_locked(claim_token, /*complete=*/true, nullptr, nullptr, &used);
+  }
+  if (remaining == 0) {
+    ILOG(kVm, "memory entries: %d freed, %d in use", freed, used);
+    return;
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
   const bool complete = scan_mapped_entries(cand, remaining);
-  int freed = 0;
-  int used = 0;
   {
     shm::Hold h(g->lock);
     if (complete) {
-      // Free unreferenced sub-range views first so their backing refs drop in the same pass.
-      for (int i = 1; i < kEntries; ++i)
-        if (g->entries[i].used && g->entries[i].backing > 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
-          free_entry(i);
-          ++freed;
-        }
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
-            g->entries[i].backing == 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
+            g->entries[i].backing == 0 && entry_ports_acquire(g->entries[i]) == 0) {
           free_entry(i);
           ++freed;
         }
     }
-    // Next time when as many again have been made (a scan reads every process's maps).
-    g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
-    if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
-    if (claim_token != 0 && g->collect_token == claim_token) g->collect_owner_pid = 0;
-    used = g->used;
+    finish_collect_locked(claim_token, complete, examined, cand_gen, &used);
   }
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
@@ -385,8 +565,7 @@ uint64_t claim_threshold_collect() {
   const int64_t now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
   const int32_t self = static_cast<int32_t>(getpid());
   shm::Hold h(g->lock);
-  if (g->collect_at == 0) g->collect_at = 1024;
-  if (g->used < g->collect_at) return 0;
+  if (!threshold_reached_locked()) return 0;
   const int32_t owner = g->collect_owner_pid;
   if (owner != 0 &&
       (kill(owner, 0) == 0 || errno == EPERM) &&
@@ -403,8 +582,7 @@ uint64_t claim_threshold_collect() {
 bool retain(int i, bool* is_immutable = nullptr) {
   shm::Hold h(g->lock);
   if (i <= 0 || i >= kEntries || !g->entries[i].used) return false;
-  __atomic_add_fetch(&g->entries[i].ports, 1, __ATOMIC_ACQ_REL);
-  ++g->entries[i].gen;
+  add_ref_locked(i);
   if (is_immutable) *is_immutable = g->entries[i].immutable;
   return true;
 }
@@ -426,8 +604,7 @@ void reclaim_dead_remote() {
       if (rm.target_task.load(std::memory_order_relaxed) == target) {
         int32_t eid = rm.entry_id;
         rm.state.store(0, std::memory_order_release);
-        if (eid > 0 && eid < kEntries)
-          __atomic_sub_fetch(&g->entries[eid].ports, 1, __ATOMIC_ACQ_REL);
+        if (eid > 0 && eid < kEntries) drop_ref(eid);
       } else {
         rm.state.store(1, std::memory_order_release);
       }
@@ -522,7 +699,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
       int cand = (start_idx + j) % kRemoteMaps;
       if (g->remote[cand].state.load(std::memory_order_acquire) != 0) continue;
       g->remote_hint = (cand + 1) % kRemoteMaps;
-      __atomic_add_fetch(&g->entries[eid].ports, 1, __ATOMIC_ACQ_REL);
+      add_ref_locked(eid);
       RemoteMap& nrm = g->remote[cand];
       nrm.state.store(3, std::memory_order_relaxed);
       nrm.target_task.store(target_task, std::memory_order_relaxed);
@@ -541,7 +718,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
 }
 
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
-  if (g->collect_at && g->used >= g->collect_at) {
+  if (threshold_reached_unlocked()) {
     reclaim_dead_remote();
     if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
   }
@@ -549,15 +726,24 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
     if (pass == 1) collect_unlocked();
     shm::Hold h(g->lock);
-    if (g->collect_at == 0) g->collect_at = 1024;
+    init_thresholds_locked();
     for (int i = 1; i < kEntries; ++i)
       if (!g->entries[i].used) {
-        uint32_t gen = g->entries[i].gen + 1;
-        g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger, gen};
+        Entry& e = g->entries[i];
+        e.used = true;
+        e.immutable = immutable;
+        e.owner = static_cast<int32_t>(getpid());
+        e.backing = 0;
+        e.base = 0;
+        e.size = len;
+        e.file_size.store(len, std::memory_order_relaxed);
+        e.ref_state.store(1, std::memory_order_release);
+        e.ledger = ledger;
+        ++e.gen;
         idx = i;
         break;
       }
-    if (idx >= 0) g->used++;
+    if (idx >= 0) g->used.fetch_add(1, std::memory_order_relaxed);
   }
   if (idx < 0) {
     logf("ikernel: out of memory entries");
@@ -575,8 +761,7 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
     logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
     if (fd >= 0) close(fd);
-    shm::Hold h(g->lock);
-    free_entry(idx);
+    discard_new_entry(idx);
     return -1;
   }
   *index = idx;
@@ -1009,7 +1194,7 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
 
 // Finalizes a cow_guard into a real MAP_PRIVATE | PROT_READ mapping on mem-<idx> if no
 // concurrent write invalidated the guard during the snapshot copy.
-void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_prot) {
+bool commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_prot) {
   LocalGuard lg;
   int slot = -1;
   for (int i = 0; i < g_local_used; ++i) {
@@ -1018,19 +1203,20 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
       break;
     }
   }
-  if (slot < 0) return;  // Concurrent writer already dirtied and unprotected the range.
+  if (slot < 0) return false;  // Concurrent writer already dirtied and unprotected the range.
   int ro_prot = orig_prot & ~PROT_WRITE;
   void* r = mmap(reinterpret_cast<void*>(addr), len, ro_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
   if (r == MAP_FAILED) {
     erase_slot_locked(slot);
     if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
     bump_maps_gen();
-    return;
+    return false;
   }
   g_local[slot].entry_id = idx;
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
   bump_maps_gen();
+  return true;
 }
 
 void abort_cow_guard(uint64_t addr, uint64_t len) {
@@ -1046,10 +1232,78 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
   }
 }
 
+// Only absent private-anonymous pages are known zeros. Keep those holes in a fresh
+// backing; present AND swapped pages still take the normal fault-tolerant byte copy.
+// A failed lookup or a changed guard/mapping leaves the caller its full-copy fallback.
+bool copy_sparse_snapshot(void* dst, uint64_t src, uint64_t len, int idx, const MapInfo& mi) {
+  const auto anonymous = [](const MapInfo& m) {
+    return !m.shared && (!m.path[0] || !strncmp(m.path, "[anon:", 6));
+  };
+  if (!anonymous(mi)) return false;
+  const long raw_page = sysconf(_SC_PAGESIZE);
+  if (raw_page <= 0) return false;
+  const uint64_t page = static_cast<uint64_t>(raw_page);
+  if ((src | len) & (page - 1)) return false;
+  int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (pm < 0) return false;
+  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+  constexpr size_t kBatch = 256;
+  constexpr uint64_t kPopulated = (1ull << 63) | (1ull << 62);
+  uint64_t pages[kBatch];
+  bool ok = true, skipped = false;
+  for (uint64_t base = 0; base < len / page && ok;) {
+    const size_t count = static_cast<size_t>(std::min<uint64_t>(kBatch, len / page - base));
+    size_t got = 0;
+    while (got < count * sizeof(uint64_t)) {
+      const ssize_t n = pread(pm, reinterpret_cast<uint8_t*>(pages) + got,
+                              count * sizeof(uint64_t) - got,
+                              static_cast<off_t>((src / page + base) * sizeof(uint64_t) + got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        ok = false;
+        break;
+      }
+      got += static_cast<size_t>(n);
+    }
+    if (!ok) break;
+    for (size_t i = 0; i < count;) {
+      if (!(pages[i] & kPopulated)) {
+        skipped = true;
+        ++i;
+        continue;
+      }
+      size_t end = i + 1;
+      while (end < count && (pages[end] & kPopulated)) ++end;
+      const uint64_t off = (base + i) * page;
+      safe_copy_from_guest(static_cast<uint8_t*>(dst) + off, src + off, (end - i) * page, idx);
+      i = end;
+    }
+    base += count;
+  }
+  close(pm);
+  if (!ok || !skipped) return ok;
+
+  // Recheck the host mapping as well as the guard: a peer can be between its
+  // on_unmap notification and its final MAP_FIXED/bump_maps_gen. No guest bytes
+  // are dereferenced while LocalGuard is held.
+  MapInfo now;
+  if (!map_info(src, &now) || now.lo > src || now.hi < src + len || !anonymous(now) ||
+      now.prot != (mi.prot & ~PROT_WRITE)) return false;
+  LocalGuard lg;
+  if (g_maps_gen.load(std::memory_order_acquire) != gen) return false;
+  for (int i = 0; i < g_local_used; ++i) {
+    const LocalMap& m = g_local[i];
+    if (m.lo == src && m.hi == src + len && !m.entry_id && m.cow_ro &&
+        m.orig_prot == mi.prot) return true;
+  }
+  return false;
+}
+
+
 // Allocates a sub-range view (or retains the root entry directly when whole-object)
 // sharing the same backing file. imm_filter: -1 = any, 0 = mutable only, 1 = immutable only.
 int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
-  if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
+  if (threshold_reached_unlocked()) reclaim_dead_remote();
   int root_id = -1;
   uint64_t root_off = 0;
   bool root_immutable = false;
@@ -1069,13 +1323,11 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     if (imm_filter == 0 && root.immutable) return -1;
     if (imm_filter == 1 && !root.immutable) return -1;
     // Pin root_id before collect_unlocked() may run so it cannot be reclaimed underneath us.
-    __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
-    ++g->entries[root_id].gen;
+    add_ref_locked(root_id);
     if (root_off == 0 && len == root.size) return root_id;
     root_immutable = root.immutable;
     root_ledger = root.ledger;
-    if (g->collect_at == 0) g->collect_at = 1024;
-    need_collect = g->used >= g->collect_at;
+    need_collect = threshold_reached_locked();
   }
   if (need_collect) {
     if (uint64_t tok = claim_threshold_collect()) collect_unlocked(tok);
@@ -1086,16 +1338,24 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i)
       if (!g->entries[i].used) {
-        uint32_t gen = g->entries[i].gen + 1;
-        g->entries[i] = {true, root_immutable, static_cast<int32_t>(getpid()), 1, root_id, root_off,
-                         len, root_ledger, gen};
+        Entry& e = g->entries[i];
+        e.used = true;
+        e.immutable = root_immutable;
+        e.owner = static_cast<int32_t>(getpid());
+        e.backing = root_id;
+        e.base = root_off;
+        e.size = len;
+        e.file_size.store(0, std::memory_order_relaxed);
+        e.ref_state.store(1, std::memory_order_release);
+        e.ledger = root_ledger;
+        ++e.gen;
         idx = i;
         break;
       }
-    if (idx >= 0) g->used++;
+    if (idx >= 0) g->used.fetch_add(1, std::memory_order_relaxed);
   }
   if (idx < 0) {
-    __atomic_sub_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+    drop_ref(root_id);
     logf("ikernel: out of memory entries");
     return -1;
   }
@@ -1213,15 +1473,52 @@ bool host_region(uint64_t at, Region* out) {
     pid_t pid = 0;
     int single_probes = 0;
     std::vector<Region> regs;
+    // The ranges changed since regs were read, up to gen (bump_maps_gen(lo, hi)).
+    std::vector<std::pair<uint64_t, uint64_t>> changed;
   };
   thread_local MapsSnap snap;
+  // Catches the snapshot up with the changes since its generation: false where one is unknown
+  // (no range, or its slot taken again by a later change).
+  auto catch_up = [](MapsSnap& s, uint64_t to) {
+    constexpr size_t kMaxChanged = 32;
+    if (to - s.gen > kMapsChanges) return false;
+    for (uint64_t g = s.gen + 1; g <= to; ++g) {
+      const MapsChange& c = g_maps_changes[g % kMapsChanges];
+      const uint64_t before = c.gen.load(std::memory_order_acquire);
+      const uint64_t lo = c.lo.load(std::memory_order_relaxed);
+      const uint64_t hi = c.hi.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (before != g || c.gen.load(std::memory_order_relaxed) != g) return false;
+      if (lo == 0 && hi == UINT64_MAX) return false;
+      if (s.changed.size() == kMaxChanged) {
+        // Too many to keep apart: the two nearest become one range over both, which can only
+        // send more queries to the host's map, never fewer.
+        std::sort(s.changed.begin(), s.changed.end());
+        auto gap = [&](size_t i) {
+          const uint64_t end = s.changed[i].second, next = s.changed[i + 1].first;
+          return next > end ? next - end : 0;
+        };
+        size_t best = 0;
+        for (size_t i = 1; i + 1 < s.changed.size(); ++i)
+          if (gap(i) < gap(best)) best = i;
+        s.changed[best].second = std::max(s.changed[best].second, s.changed[best + 1].second);
+        s.changed.erase(s.changed.begin() + static_cast<long>(best) + 1);
+      }
+      s.changed.emplace_back(lo, hi);
+    }
+    s.gen = to;
+    return true;
+  };
 
   const uint64_t glo = vm::kGuestLo;
   const uint64_t ghi = vm::guest_hi();
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
   const pid_t pid = getpid();
 
+  if (snap.gen != 0 && snap.gen != gen && snap.pid == pid && snap.ghi == ghi && !catch_up(snap, gen))
+    snap.gen = 0;
   if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+    snap.changed.clear();
     const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     if (procmap_query_enabled().load(std::memory_order_relaxed)) {
@@ -1257,6 +1554,18 @@ bool host_region(uint64_t at, Region* out) {
 
   auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
                              [](uint64_t addr, const Region& r) { return addr < r.hi; });
+  // The answer stands unless a change since the read met it, or the gap before it (touching
+  // counts: the host joins a new mapping with a neighbour of the same kind). Where one did, the
+  // map is read again, which leaves no changes to meet.
+  if (!snap.changed.empty()) {
+    const uint64_t lo = it == snap.regs.end() ? at : std::min(at, it->lo);
+    const uint64_t hi = it == snap.regs.end() ? ghi : it->hi;
+    for (const auto& c : snap.changed)
+      if (c.first <= hi && c.second >= lo) {
+        snap.gen = 0;
+        return host_region(at, out);
+      }
+  }
   if (it == snap.regs.end()) return false;
   *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared, it->dev, it->inode};
   return true;
@@ -1380,7 +1689,21 @@ bool region(uint64_t at, Region* out) {
 void port_gone(uint64_t data) {
   const uint64_t index = entry_index(data);
   if (!g || index == 0 || index >= kEntries) return;
-  __atomic_sub_fetch(&g->entries[index].ports, 1, __ATOMIC_ACQ_REL);
+  drop_ref(static_cast<int>(index));
+}
+
+void dead_counters(int32_t* entries, int64_t* bytes) {
+  if (entries) *entries = g ? g->dead_entries.load(std::memory_order_acquire) : 0;
+  if (bytes) *bytes = g ? g->dead_bytes.load(std::memory_order_acquire) : 0;
+}
+
+uint64_t backing_file_size(uint64_t index) {
+  if (!g || index == 0 || index >= kEntries) return 0;
+  shm::Hold h(g->lock);
+  const Entry& e = g->entries[index];
+  const int fid = e.used ? (e.backing > 0 ? e.backing : static_cast<int>(index)) : 0;
+  if (fid <= 0 || fid >= kEntries || !g->entries[fid].used) return 0;
+  return g->entries[fid].file_size.load(std::memory_order_acquire);
 }
 
 bool on_write_fault(uint64_t addr) {
@@ -1440,7 +1763,7 @@ void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + 
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
-  bump_maps_gen();
+  bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
@@ -1720,10 +2043,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         bool guarded = uniform_src && !mi.shared && begin_cow_guard(src, size, src_prot);
         void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (tmp != MAP_FAILED) {
-          safe_copy_from_guest(tmp, src, size, idx);
+          if (!guarded || !copy_sparse_snapshot(tmp, src, size, idx, mi))
+            safe_copy_from_guest(tmp, src, size, idx);
           munmap(tmp, size);
 
-          if (guarded) commit_cow_guard(src, size, idx, fd, src_prot);
+          bool src_mapped = guarded && commit_cow_guard(src, size, idx, fd, src_prot);
 
           bool dst_ok = false;
           {
@@ -1741,7 +2065,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
             }
           }
           close(fd);
-          port_gone(static_cast<uint64_t>(idx));
+          if (src_mapped || dst_ok) {
+            port_gone(static_cast<uint64_t>(idx));
+          } else {
+            discard_new_entry(idx);
+          }
           if (dst_ok) {
             bump_maps_gen();
             ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
@@ -1751,7 +2079,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         } else {
           if (guarded) abort_cow_guard(src, size);
           close(fd);
-          port_gone(static_cast<uint64_t>(idx));
+          discard_new_entry(idx);
         }
       }
     }
@@ -1933,7 +2261,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
       if (!allow_exec_rx) {
         close(fd);
-        port_gone(static_cast<uint64_t>(idx));
+        discard_new_entry(idx);
         return probe_err == EACCES ? 2 : 1;
       }
       if (!allow_exec_rw) {
@@ -1948,8 +2276,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     // requests (< kCowMinSize) skip /proc/self/maps entirely.
     bool guarded = false;
     int orig_prot = PROT_READ | PROT_WRITE;
+    MapInfo src_mi{};
     if (want_copy && len >= kCowMinSize) {
-      MapInfo src_mi{};
       if (map_info(addr, &src_mi) && src_mi.lo <= addr) {
         orig_prot = src_mi.prot;
         if (!(src_mi.prot & PROT_EXEC) && addr + len <= src_mi.hi &&
@@ -1963,10 +2291,11 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     if (tmp == MAP_FAILED) {
       if (guarded) abort_cow_guard(addr, len);
       close(fd);
-      port_gone(static_cast<uint64_t>(idx));
+      discard_new_entry(idx);
       return 6;
     }
-    safe_copy_from_guest(tmp, addr, len, idx);
+    if (!guarded || !copy_sparse_snapshot(tmp, addr, len, idx, src_mi))
+      safe_copy_from_guest(tmp, addr, len, idx);
     munmap(tmp, len);
 
     if (want_copy) {
@@ -1975,6 +2304,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
       int map_error = 0;
+      bool mapped_any = false;
       {
         // READ-only CoW records survive prepare_write. Invalidate them before
         // replacement, and publish the new records under the same lookup lock.
@@ -1988,6 +2318,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
             map_error = errno;
             break;
           }
+          mapped_any = true;
           if (s.prot & PROT_EXEC) {
             __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
           }
@@ -2001,7 +2332,11 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
       if (map_error) {
         close(fd);
-        port_gone(static_cast<uint64_t>(idx));
+        if (mapped_any) {
+          port_gone(static_cast<uint64_t>(idx));
+        } else {
+          discard_new_entry(idx);
+        }
         return map_error == EACCES ? 2 : 1;
       }
       vm::note_ro_cache_write(addr, len);
@@ -2027,14 +2362,14 @@ Ledger ledger_of(uint64_t data) {
 int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot) {
   ensure_table();
-  Entry e{};
+  EntrySnapshot e{};
   int file_id = static_cast<int>(index);
   uint64_t backing_size = 0;
   struct FilePin {
     int id = 0;
     void release() {
       if (id > 0) {
-        __atomic_sub_fetch(&g->entries[id].ports, 1, __ATOMIC_ACQ_REL);
+        drop_ref(id);
         id = 0;
       }
     }
@@ -2043,19 +2378,16 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   {
     shm::Hold h(g->lock);
     if (index == 0 || index >= kEntries) return 4;
-    e = g->entries[index];
+    e = snapshot_entry_locked(static_cast<int>(index));
     if (e.used) {
       if (e.backing > 0) {
         file_id = e.backing;
         if (file_id >= kEntries || !g->entries[file_id].used) return 4;
-        backing_size = g->entries[file_id].size;
-      } else {
-        backing_size = e.size;
       }
+      backing_size = g->entries[file_id].file_size.load(std::memory_order_relaxed);
       // Pin file_id across lock drop + mmap installation so collect_unlocked() cannot unlink
       // or reclaim mem-<file_id> before the mapping is visible in /proc/<pid>/maps.
-      __atomic_add_fetch(&g->entries[file_id].ports, 1, __ATOMIC_ACQ_REL);
-      ++g->entries[file_id].gen;
+      add_ref_locked(file_id);
       file_pin.id = file_id;
     }
   }
@@ -2077,11 +2409,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
   // the file so those pages read as zeros instead of raising SIGBUS.
-  if (need_grow) {
-    struct stat st;
-    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
-      (void)ftruncate(fd, static_cast<off_t>(file_off + len));
-  }
+  if (need_grow) grow_backing_file(fd, file_id, file_off + len);
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
@@ -2151,7 +2479,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   close(fd);
   if (prot & PROT_EXEC)
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
-  bump_maps_gen();
+  bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
        (unsigned long long)file_off, (unsigned long long)addr, (unsigned long long)len);
@@ -2265,18 +2593,18 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
                      uint32_t flags, uint64_t offset, bool copy, int cur_prot) {
   ensure_table();
   if (ipc::pid_of_task(target_task) < 0) return 4;
-  Entry e{};
+  EntrySnapshot e{};
   int file_id = 0;
   uint64_t backing_size = 0;
   bool imm = false;
   {
     shm::Hold h(g->lock);
     if (index == 0 || index >= kEntries || !g->entries[index].used) return 4;
-    e = g->entries[index];
+    e = snapshot_entry_locked(static_cast<int>(index));
     file_id = e.backing > 0 ? e.backing : static_cast<int>(index);
     if (file_id <= 0 || file_id >= kEntries || !g->entries[file_id].used) return 4;
-    __atomic_add_fetch(&g->entries[file_id].ports, 1, __ATOMIC_ACQ_REL);
-    backing_size = g->entries[file_id].size;
+    add_ref_locked(file_id);
+    backing_size = g->entries[file_id].file_size.load(std::memory_order_relaxed);
     imm = g->entries[file_id].immutable;
   }
   if (size > UINT64_MAX - (vm::kPage - 1)) {
@@ -2310,9 +2638,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   if (e.backing == 0 && file_off + len > backing_size) {
     int fd = fd_for(file_id, false);
     if (fd >= 0) {
-      struct stat st;
-      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
-        (void)ftruncate(fd, static_cast<off_t>(file_off + len));
+      grow_backing_file(fd, file_id, file_off + len);
       close(fd);
     }
   }

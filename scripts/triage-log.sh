@@ -27,13 +27,18 @@ grep -aE '^ikernel: abort_with_payload' "$L" |
 section "library messages (uncaught exceptions, abort text)"
 grep -aE "^  [A-Za-z0-9_.+-]+'s message: " "$L" | sed -E 's/^  //' | count 20
 
+# Guest diagnostics can quote host signals. Match the process exit record itself.
+host_exit='^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: '
+host_sigkill="${host_exit}(host signal 9)$"
+host_signal="${host_exit}(host signal [0-9]+)$"
 section "host signal 9 (sender unknown)"
-grep -aE 'ended without notice: host signal 9$' "$L" |
-  sed -E 's/^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: (host signal [0-9]+)$/\1  \2/' | count
+sed -nE "s/$host_sigkill/\1  \2/p" "$L" | count
 
 section "other host signal observations"
-grep -aE 'ended without notice: host signal' "$L" | grep -avE 'host signal 9$' |
-  sed -E 's/^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: (host signal [0-9]+)$/\1  \2/' | count
+sed -nE "s/$host_signal/\1  \2/p" "$L" | grep -avE 'host signal 9$' | count
+
+section "host exits without notice (program, exit status)"
+sed -nE "s/${host_exit}(exit status [0-9]+)$/\1  \2/p" "$L" | count
 
 section "faults only reported (os_fault_with_payload)"
 grep -aE '^ikernel: os_fault_with_payload' "$L" | sed -E 's/^ikernel: os_fault_with_payload //' | count 15
@@ -52,9 +57,11 @@ grep -aE "^ikernel: no thread for the display's swaps" "$L" |
 grep -aE "^ikernel: IOSurface .*no surface RAM here" "$L" |
   sed -E 's/^ikernel: //' | count 5
 
+# Older logs have no outcome; current logs also report requests that were refused.
+reboot='^ikernel: reboot\([^)]*\)( from pid [0-9]+: (restart|shut down))?$'
 section "memory pressure (jetsam) and reboots"
 grep -aE '^ikernel: jetsam: pid ' "$L" | sed -E 's/^ikernel: jetsam: //' | count 10
-grep -aE '^ikernel: reboot\(' "$L" | sed -E 's/^ikernel: //' | count 5
+grep -aE "$reboot" "$L" | sed -E 's/^ikernel: //' | count 5
 
 section "firmware and links that did not come up"
 grep -aE '^ikernel: cannot load .*: errno [0-9]+$' "$L" | sed -E 's/^ikernel: //' | count 10
@@ -67,9 +74,9 @@ section "totals"
 printf 'crashes %s  aborts %s  host SIGKILL reports %s  reported faults %s\n' \
   "$(grep -acE '^ikernel: guest .* pid [0-9]+\): signal .* pc ' "$L" || true)" \
   "$(grep -acE '^ikernel: abort_with_payload' "$L" || true)" \
-  "$(grep -acE 'ended without notice: host signal 9$' "$L" || true)" \
+  "$(grep -acE "$host_sigkill" "$L" || true)" \
   "$(grep -acE '^ikernel: os_fault_with_payload' "$L" || true)"
 printf 'CPU-only window server %s  jetsam %s  reboots %s\n' \
   "$(grep -acE '^ikernel: .*the window server stays on the CPU$' "$L" || true)" \
   "$(grep -acE '^ikernel: jetsam: pid ' "$L" || true)" \
-  "$(grep -acE '^ikernel: reboot\(' "$L" || true)"
+  "$(grep -acE "$reboot" "$L" || true)"

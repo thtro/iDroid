@@ -14,7 +14,7 @@
   tools/panel.py rec swipe ... save DIR 5  # every 5th frame presented during the actions
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
 
-IDROID_PANEL_PORT names another port than 27042 (a second system's panel link).
+IDROID_PANEL_PORT sets the panel port (default 27042). The audio link uses the next port.
 A system scripts/boot.sh started serves the link on TCP. The app's serves it on a private
 socket only, and on TCP too with `--panel-port 27042` in its files/ikernel.args.
 
@@ -33,6 +33,8 @@ import zlib
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
+KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
+GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
 AUDIO = 0x55414449
 
 
@@ -47,10 +49,9 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
-    sensors to send samples of) are passed over."""
+    """Read frames and power, skipping peripheral requests this viewer cannot serve."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
-    while magic == SENSOR_RATE:
+    while magic in (SENSOR_RATE, KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR, GAMEPAD_COLOR, GAMEPAD_ENABLE):
         magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)
@@ -134,60 +135,77 @@ def touch(s, phase, x, y, finger=0):
     s.sendall(struct.pack("<3I2f", TOUCH, finger, phase, x, y))
 
 
+def panel_port():
+    return int(os.environ.get("IDROID_PANEL_PORT", "27042"))
+
+
 def listen(path, seconds):
     """Writes what the speaker plays in the next `seconds` to a WAV file (silence where
     nothing plays, as the link sends samples only while there is sound)."""
     import wave
 
-    s = socket.create_connection(("127.0.0.1", 27043))
+    s = socket.create_connection(("127.0.0.1", panel_port() + 1))
     magic, rate, channels, bits = struct.unpack("<4I", recv_exact(s, 16))
-    if magic != AUDIO:
+    if magic != AUDIO or bits not in (16, 32):
         sys.exit("not the audio link")
     frame = channels * bits // 8
-    start = time.time()
-    s.settimeout(0.1)
+    total = int(seconds * rate) * frame
+    start = time.monotonic()
+    deadline = start + seconds
     out = bytearray()
     pending = b""
     heard = 0
     last = None  # when samples last arrived
-    while True:
+    while len(out) < total:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        s.settimeout(remaining)
         try:
             chunk = s.recv(1 << 16)
-            if not chunk:
-                break
         except socket.timeout:
-            chunk = b""
-        elapsed = time.time() - start
-        if chunk:
-            # Sound after a pause starts where the clock says; sound that goes on follows
-            # what came before it, however unevenly it arrives.
-            if last is None or elapsed - last > 0.3:
-                gap = int(elapsed * rate) * frame - len(out)
-                if gap > 0:
-                    out += bytes(gap)
-            last = elapsed
-            pending += chunk
-            whole = len(pending) - len(pending) % frame
-            out += pending[:whole]
-            heard += whole
-            pending = pending[whole:]
-        if elapsed >= seconds:
             break
-    total = int(seconds * rate) * frame
+        now = time.monotonic()
+        if not chunk or now >= deadline:
+            break
+        elapsed = now - start
+        # Sound after a pause starts where the clock says; sound that goes on follows
+        # what came before it, however unevenly it arrives.
+        if last is None or elapsed - last > 0.3:
+            gap = min(total, int(elapsed * rate) * frame) - len(out)
+            if gap > 0:
+                out += bytes(gap)
+        last = elapsed
+        pending += chunk
+        whole = min(len(pending) - len(pending) % frame, total - len(out))
+        out += pending[:whole]
+        heard += whole
+        pending = pending[whole:]
     out += bytes(max(0, total - len(out)))
+    if bits == 32:
+        # IDAU32 is IEEE float. Keep listen's WAV output signed PCM16 for test-audio.sh.
+        # A non-finite sample (NaN, infinity) is written as silence.
+        import array
+        import math
+        pcm = array.array("h", (min(32767, max(-32768, round(x * 32768))) if math.isfinite(x) else 0
+                                for x, in struct.iter_unpack("<f", out)))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        out = pcm.tobytes()
     with wave.open(path, "wb") as w:
         w.setnchannels(channels)
-        w.setsampwidth(bits // 8)
+        w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes(bytes(out))
-    print(f"{path}: {rate} Hz, {channels} channels, {bits} bits; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
+    heard_as = "Float32 input, PCM16 WAV" if bits == 32 else "PCM16"
+    print(f"{path}: {rate} Hz, {channels} channels, {heard_as}; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
 
 
 def main(argv):
     if argv[:1] == ["listen"] and len(argv) >= 2:
         listen(argv[1], float(argv[2]) if len(argv) > 2 else 5)
         return
-    s = socket.create_connection(("127.0.0.1", int(os.environ.get("IDROID_PANEL_PORT", "27042"))))
+    s = socket.create_connection(("127.0.0.1", panel_port()))
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frames = Frames(s)
     frames.start()

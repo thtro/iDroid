@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -26,6 +28,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -194,6 +197,9 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 
 // The host's socket, "" for none. Set before the first fork.
 std::string g_host;
+// The handshake peer is shared by this boot's clients, including forked children.
+int g_host_pidfd = -1;
+pid_t g_host_pid = -1;
 
 // Connections of no client's, for surface and shared event calls from any thread: one a call
 // or batch in flight, kept for the next. A fork's child has none of its parent's.
@@ -674,6 +680,19 @@ bool use_host(const char* socket_path) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  if (ok && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
+    g_host_pid = peer.pid;
+    // Guest CLOEXEC_DEFAULT cleanup closes unnamed low descriptors on spawn.
+    const int pfd = pidfd::open(peer.pid);
+    if (pfd >= fileport::kPrivate) {
+      g_host_pidfd = pfd;
+    } else if (pfd >= 0) {
+      g_host_pidfd = fcntl(pfd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      ::close(pfd);  // On failure has_host() uses the handshake PID.
+    }
+  }
   ::close(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
@@ -684,6 +703,17 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool is_host_pidfd(int fd) { return fd >= 0 && fd == g_host_pidfd; }
+bool has_host() {
+  if (!g_present || g_host.empty() || g_host_pid <= 0) return false;
+  if (g_host_pidfd < 0) return kill(g_host_pid, 0) == 0 || errno == EPERM;
+  pollfd peer{g_host_pidfd, POLLIN, 0};
+  int n;
+  do {
+    n = poll(&peer, 1, 0);
+  } while (n < 0 && errno == EINTR);
+  return n == 0;
+}
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
@@ -1014,21 +1044,66 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
-                                 uint64_t signal_name, uint64_t signal_value) {
+                                 uint64_t signal_name, uint64_t signal_value, uint32_t swap,
+                                 uint64_t not_before_ns) {
+  // A host from before the swap's id and time takes the request without them (gpu_link.h's
+  // ask_swap): its swaps are then shown as they were before, with no times told of them.
+  static std::atomic<bool> g_plain_swaps{false};
   uint64_t out = 0;
-  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
-                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  bool plain = g_plain_swaps.load(std::memory_order_relaxed);
+  const int32_t result = gpulink::ask_swap(
+      [&](bool whole) {
+        out = 0;
+        if (whole)
+          return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
+                                               signal_name, signal_value, swap, not_before_ns},
+                              &out);
+        return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
+                                             signal_name, signal_value},
+                            &out);
+      },
+      kIOReturnBadArgument, &plain);
+  if (plain && !g_plain_swaps.exchange(true, std::memory_order_relaxed))
+    logf("ikernel: the GPU's host takes a swap without its id and time: an older one, which tells no swap's time");
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
   // The caller must retire its registered front before any recovery RPC.
   return gpulink::swap_reply(result == 0, out);
 }
 
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+void frame_thread(bool compositor) {
+  if (g_host.empty()) return;
+  // A connection of its own: the display's is the swap thread's alone, and this is asked once
+  // a thread.
+  const int fd = dial();
+  if (fd < 0) return;
+  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
+  ::close(fd);
+}
+
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
+                     uint64_t not_before_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
+  const bool shown =
+      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
+}
+
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {
+  if (g_host.empty()) return -1;
+  if (*link < 0) *link = dial();
+  if (*link < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kShown;
+  rq.in[rq.scalars_in++] = timeout_ms;
+  if (feedback) rq.in[rq.scalars_in++] = feedback;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
+  if (rp.result != 0) return -2;
+  return gpulink::read_shown(rp, out, max);
 }
 
 bool surface_ram(int* fd, uint64_t* size) {
