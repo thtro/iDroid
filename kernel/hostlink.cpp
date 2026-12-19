@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "fileport.h"
 #include "identity.h"
 #include "sensors.h"
 #include "log.h"
@@ -692,7 +693,7 @@ int listen_tcp(int port, int backlog, const char* name, bool retry = false) {
   sa.sin_family = AF_INET;
   sa.sin_port = htons(static_cast<uint16_t>(port));
   sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  int ls = fileport::above_guest(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   int one = 1;
   if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, backlog) != 0) {
@@ -711,7 +712,7 @@ int listen_tcp(int port, int backlog, const char* name, bool retry = false) {
 // A connection to one of a link's listeners: a TCP client's has no delay, and a Unix
 // socket's must be the app's (peer_is_self). -1: none, or not one to serve.
 int accept_link(int ls, bool unix_socket) {
-  int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+  int fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
   if (fd < 0) return -1;
   if (unix_socket) {
     if (!peer_is_self(fd)) {
@@ -804,7 +805,7 @@ void* battery_main(void*) {
       // The listener is nonblocking so fork only waits for the descriptor
       // to be recorded, never for a client to connect.
       std::lock_guard<std::mutex> hold(g_battery_fds_lock);
-      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
       if (fd < 0) {
         if (errno == EINTR || errno == EAGAIN) continue;
         break;
@@ -1040,7 +1041,7 @@ void* wifi_main(void*) {
     int fd;
     {
       std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
-      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
       if (fd < 0) {
         if (errno == EINTR || errno == EAGAIN) continue;
         break;
@@ -1180,7 +1181,7 @@ int listen_unix(const char* path, const char* name, int backlog) {
     if (lock >= 0) close(lock);
     return -1;
   }
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  int fd = fileport::above_guest(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   bool ok = fd >= 0 && bound(fd);
   if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
   ok = ok && listen(fd, backlog) == 0;
@@ -1313,6 +1314,7 @@ int audio_open(bool cloexec) {
   // Records, so that a write is taken whole or not at all.
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  pair[0] = fileport::above_guest(pair[0]);  // the link's end; pair[1] is the guest's
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
   pthread_t t;
@@ -1353,7 +1355,7 @@ void* volume_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
   if (g_volume_socket && strlen(g_volume_socket) < sizeof(sockaddr_un{}.sun_path)) {
-    ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ls = fileport::above_guest(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (ls >= 0) {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
       g_volume_listener = ls;
@@ -1423,7 +1425,7 @@ void* volume_main(void* arg) {
       break;
     }
     if (ls >= 0 && (fds[1].revents & POLLIN)) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      int fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
       if (fd >= 0) {
         ucred peer{};
         socklen_t len = sizeof peer;
@@ -1538,6 +1540,7 @@ int volume_open(bool cloexec) {
     g_volume_opening = false;
     return -1;
   }
+  pair[0] = fileport::above_guest(pair[0]);  // the link's end; pair[1] is the guest's
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
   pthread_t t;
@@ -1614,7 +1617,7 @@ void battery_after_fork(bool child) {
 }
 
 void serve_wifi_client(int fd) {
-  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   std::atomic<bool> local_stop{false};
   uint32_t cursor = wifi::latest_command_seq();
   uint32_t start_gen = wifi::cmd_generation()
@@ -1637,7 +1640,7 @@ void serve_wifi_client(int fd) {
 bool serve_wifi(const char* path) {
   int fd = listen_unix(path, "wifi");
   if (fd < 0) return false;
-  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   if (wake < 0) {
     logf("ikernel: wifi link: cannot create eventfd: errno %d", errno);
     close(fd);
@@ -1701,7 +1704,7 @@ void wifi_after_fork(bool child) {
 bool serve_torch(const char* path) {
   int fd = listen_unix(path, "torch");
   if (fd < 0) return false;
-  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   if (wake < 0) {
     logf("ikernel: torch link: cannot create eventfd: errno %d", errno);
     close(fd);
@@ -1765,7 +1768,7 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   clear_owner_watch();
   if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    int pfd = pidfd::open(owner_pid);
+    int pfd = fileport::above_guest(pidfd::open(owner_pid));
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
@@ -1834,7 +1837,7 @@ bool TorchSession::handle_poll(short ls_revents, short wake_revents, short clien
     int fd = -1;
     {
       std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
       if (fd < 0) {
         if (errno != EINTR && errno != EAGAIN) return false;
       } else {

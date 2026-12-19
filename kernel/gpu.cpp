@@ -339,6 +339,8 @@ bool connect_host(int fd) {
                  static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len)) == 0;
 }
 
+// A connection to the host: the client's pooled ones, the display's (kept across an exec,
+// as the pid stays) and the frame thread's, above the guest's descriptors.
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd >= 0 && !connect_host(fd)) {
@@ -347,7 +349,7 @@ int dial() {
     errno = error;
     return -1;
   }
-  return fd;
+  return fileport::above_guest(fd);
 }
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
@@ -571,16 +573,6 @@ void give_plain(int fd, bool good) {
   ::close(fd);
 }
 
-// spawn's CLOEXEC_DEFAULT closes the low descriptors, and a shell can reuse
-// their numbers for unrelated files before its first GPU call.
-int prefer_private(int fd) {
-  if (fd >= fileport::kPrivate) return fd;
-  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  if (high < 0) return fd;
-  ::close(fd);
-  return high;
-}
-
 int take_plain() {
   int fd;
   {
@@ -594,7 +586,7 @@ int take_plain() {
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
-    fd = prefer_private(fd);
+    fd = fileport::above_guest(fd);
     g_plain_all.push_back(fd);
   }
   if (connect_host(fd)) return fd;
@@ -1249,7 +1241,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        int backing = prefer_private(file);
+        int backing = fileport::above_guest(file);
         if (backing < fileport::kPrivate) {
           struct stat st;
           if (fstat(backing, &st) < 0) {
