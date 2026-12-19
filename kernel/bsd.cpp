@@ -191,7 +191,7 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 // Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
 // component's metadata where the resolver had it (path::resolve_stat).
 int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
-            struct stat* st_out = nullptr, bool* have_st = nullptr) {
+            struct stat* st_out = nullptr, bool* have_st = nullptr, bool no_link_anywhere = false) {
   if (have_st) *have_st = false;
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
@@ -201,8 +201,9 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
     if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
     b = base;
   }
-  if (st_out && have_st) return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
-  return path::resolve(gpth, follow, host_out, nullptr, b);
+  if (st_out && have_st && !no_link_anywhere)
+    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
+  return path::resolve(gpth, follow, host_out, nullptr, b, no_link_anywhere);
 }
 
 // The app container UUID changes on install. A bundle with the same name must
@@ -3179,11 +3180,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
-      bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
+      // ditto and a bundle's copyfile ask with AT_SYMLINK_NOFOLLOW_ANY: a last link they are
+      // told is a folder or a file is copied as one (a framework's Versions/Current, ...).
+      const bool no_links = a[3] & d::AT_SYMLINK_NOFOLLOW_ANY_;
+      bool follow = !(a[3] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
       struct stat st;
       bool have_st = false;
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
-                          follow ? &st : nullptr, follow ? &have_st : nullptr))
+                          follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
@@ -3195,7 +3199,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // AT_SYMLINK_NOFOLLOW_ANY (0x800), AT_RESOLVE_BENEATH (0x2000) and AT_UNIQUE (0x8000)
       // as well; any other bit is EINVAL before the path is looked at.
       const uint32_t aflags = n == B_faccessat ? static_cast<uint32_t>(a[3]) : 0;
-      if (aflags & ~(d::AT_EACCESS_ | d::AT_SYMLINK_NOFOLLOW_ | 0x800u | 0x2000u | 0x8000u)) return Sys::fail(d::EINVAL_);
+      if (aflags & ~(d::AT_EACCESS_ | d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_ | 0x2000u | 0x8000u))
+        return Sys::fail(d::EINVAL_);
+      const bool no_links = aflags & d::AT_SYMLINK_NOFOLLOW_ANY_;
       // A name that ends in a slash asks for the directory it names: a last link is
       // followed whatever the flags say, and what is found has to be a directory. The
       // resolver drops the slash, so it is looked for here.
@@ -3203,9 +3209,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
       const size_t asked_len = strlen(asked);
       const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
-      const bool link_itself = (aflags & d::AT_SYMLINK_NOFOLLOW_) && !as_dir;
+      const bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
       int e = n == B_access ? path::resolve(asked, true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp);
+                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp, nullptr, nullptr, no_links);
       if (e) return Sys::fail(e);
       struct stat lst;
       if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) return Sys::fail(d::ENOTDIR_);
