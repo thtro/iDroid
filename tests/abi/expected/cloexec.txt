@@ -1,0 +1,32 @@
+F_SETFD: 0
+FIOCLEX: 0
+pipe: 0
+flags before: 0 1 1 1 0
+fork+execv 0: open, close-on-exec 0
+fork+execv 1: closed
+fork+execv 2: closed
+fork+execv 3: closed
+fork+execv 4: open, close-on-exec 0
+fork+execv 5: closed
+fork+execv 6: closed
+posix_spawn 0: open, close-on-exec 0
+posix_spawn 1: closed
+posix_spawn 2: closed
+posix_spawn 3: closed
+posix_spawn 4: open, close-on-exec 0
+posix_spawn 5: closed
+posix_spawn 6: closed
+file actions 0: closed
+file actions 1: open, close-on-exec 0
+file actions 2: open, close-on-exec 0
+file actions 3: closed
+cloexec default 0: open, close-on-exec 0
+cloexec default 1: closed
+cloexec default 2: closed
+cloexec default 3: open, close-on-exec 0
+cloexec default 4: open, close-on-exec 0
+parent after: 1 1
+spawn waiter: 0
+read after exec: 0
+waiter ended: 0
+end: reached
