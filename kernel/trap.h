@@ -92,6 +92,12 @@ void open_after_fork(bool child);
 void reset_fd_slots_after_fork();
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
+// ikernel's own descriptors in the guest's range (below fileport::kPrivate), which neither an
+// exec nor a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT closes: the log, kevent's epoll and edge
+// duplicates, the kernel control and Wi-Fi event peers, the route watch, pending opens.
+bool kernel_fd(int fd);
+// At exec: close the guest's descriptors marked close-on-exec, as XNU's exec does.
+void close_on_exec();
 
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.

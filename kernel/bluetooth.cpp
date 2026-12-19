@@ -1030,6 +1030,7 @@ int open_endpoint(bool commands, int flags) {
   if (pipe2(fds, O_CLOEXEC)) return -1;
   int& worker = fds[commands ? 0 : 1];  // the worker's end, above the guest's descriptors
   worker = fileport::above_guest(worker);
+  if (!(flags & O_CLOEXEC)) fcntl(fds[commands ? 1 : 0], F_SETFD, 0);  // the guest's: only if asked
   // A stalled reader must not keep a worker alive after the session ends.
   if ((!commands && fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) ||
       ((flags & O_NONBLOCK) && fcntl(fds[commands ? 1 : 0], F_SETFL, O_NONBLOCK) < 0)) {

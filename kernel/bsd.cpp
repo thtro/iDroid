@@ -858,7 +858,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   uint32_t rdev;
   char image[path::kMax];
   if (disk_node(host_path, &raw, &rdev, image)) {
-    int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
+    int fd = open(image, lflags & (O_ACCMODE | O_CLOEXEC));  // close-on-exec only if asked
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
@@ -875,7 +875,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
     threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
-    return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+    return host(open(fifo, O_RDONLY | O_NOFOLLOW | (lflags & (O_NONBLOCK | O_CLOEXEC))));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.
@@ -885,7 +885,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     char file[path::kMax];
     if (snprintf(file, sizeof file, "%s/../network-check.report", path::root()) >= static_cast<int>(sizeof file))
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(file, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | (lflags & O_CLOEXEC));
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
@@ -902,7 +902,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     char file[path::kMax];
     if (snprintf(file, sizeof file, "%s/../orientation-lock", path::root()) >= static_cast<int>(sizeof file))
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open(file, O_WRONLY | O_CREAT | O_NOFOLLOW | (lflags & O_CLOEXEC), 0600);
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
@@ -925,7 +925,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     unsigned required = codec;
     if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
     if (avc::active.mac) required |= avc::kSurfaces;
-    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
+    return open_bridge(lflags, "avc.sock", 0, required);
   }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
@@ -2537,6 +2537,29 @@ int replace_guest_slot(int from, int to, int flags) {
   return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
 }
 
+bool kernel_fd(int fd) {
+  return fd == kLogFd || fileport::is_endpoint(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+         gpu::is_host_pidfd(fd) || is_open_receiver(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
+         wifi::is_internal_fd(fd);
+}
+
+// XNU's exec (fdt_exec) closes every descriptor marked close-on-exec. The image is replaced
+// inside this host process, so the host's own exec never does: close the guest's here, as
+// its close() would. ikernel's own are host close-on-exec too and stay.
+void close_on_exec() {
+  for (int fd = 0; fd < fileport::kPrivate; ++fd) {
+    const int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || !(flags & FD_CLOEXEC) || kernel_fd(fd)) continue;
+    kevent::fd_gone(fd);
+    net_fd_closed(fd);
+    fsevents::forget(fd);
+    dev_synth_drop(fd);
+    const int lo = net_lo_closing(fd);
+    close_guest_slot(fd);
+    net_lo_closed(lo);
+  }
+}
+
 namespace {
 
 Sys psynch_mutexwait(uint64_t m) {
@@ -4064,7 +4087,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = false;
           return -1;
         }
-        int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
+        int fd = checked_write_open(host, lflags & ~(O_CREAT | O_TRUNC), 0, created);
         if (fd < 0) {
           const int e = errno;
           *err_out = d::err(e);

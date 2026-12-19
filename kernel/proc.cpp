@@ -1282,6 +1282,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
+  // After the old image's GPU connections are gone. Not for the first program this ikernel
+  // starts, which keeps what was opened before it (its stdio, the host links' listeners).
+  static bool exec_closes = false;  // copied by fork: set in every process but the first
+  if (exec_closes) trap::close_on_exec();
+  exec_closes = true;
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -2678,6 +2683,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = trap::spawn_open(hp, lflags, mode);
+            // XNU marks an open action's descriptor inherited (UF_INHERIT): the exec keeps
+            // it, O_CLOEXEC or not (a dup2 below gives a copy without the flag).
+            if (nfd >= 0 && nfd == fd) fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) & ~FD_CLOEXEC);
             if (nfd >= 0 && nfd != fd) {
               if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
@@ -2717,9 +2725,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
-  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
+  if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed (not ikernel's)
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
+      if (!keep[fd] && fcntl(fd, F_GETFD) >= 0 && !trap::kernel_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);
