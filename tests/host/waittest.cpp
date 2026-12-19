@@ -99,6 +99,30 @@ static void spin_budget_tests() {
   check(misses >= 30 && misses <= 80, "a hitting object stops watching after some 50 misses");
 }
 
+// A watch's length in timer ticks: exact for a CNTFRQ that is no whole number of MHz.
+static void tick_conversion_tests() {
+  check(shm::ns_to_ticks(200000, 24000000) == 4800, "200 us at 24 MHz");
+  check(shm::ns_to_ticks(200000, 19200000) == 3840, "200 us at 19.2 MHz");
+  check(shm::ticks_to_ns(3840, 19200000) == 200000, "3840 ticks at 19.2 MHz");
+  check(shm::ns_to_ticks(200000, 32768) == 7 && shm::ticks_to_ns(7, 32768) == 213623,
+        "a timer under 1 MHz still bounds a watch");
+  check(shm::ns_to_ticks(4000000000000ull, 1000000000) == 4000000000000ull &&
+            shm::ticks_to_ns(4000000000000ull, 1000000000) == 4000000000000ull,
+        "no 64-bit overflow at 1 GHz");
+  check(shm::ns_to_ticks(UINT64_MAX, 2000000000) == UINT64_MAX &&
+            shm::ticks_to_ns(UINT64_MAX, 1) == UINT64_MAX,
+        "conversions saturate");
+  check(shm::ns_to_ticks(1000, 0) == 0 && shm::ticks_to_ns(1000, 0) == 0, "no timer: no ticks");
+  // A watch run out to its limit has spent at least the timeout, so shortens it to 0.
+  bool exact = true;
+  for (uint64_t f : {32768ull, 1000000ull, 19200000ull, 24000000ull, 25000000ull, 1000000000ull})
+    for (uint64_t ns : {1ull, 999ull, 3000000ull, 200000000ull, 123456789ull}) {
+      const uint64_t t = shm::ns_to_ticks(ns, f);
+      if (shm::ticks_to_ns(t, f) < ns || (t && shm::ticks_to_ns(t - 1, f) >= ns)) exact = false;
+    }
+  check(exact, "the fewest ticks lasting the limit");
+}
+
 static void spin_wait_tests(std::atomic<uint32_t>* word) {
   word->store(0);
   shm::g_spin_cap_us = 0;
@@ -213,6 +237,7 @@ int main() {
   check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the waker exited cleanly");
 
   spin_budget_tests();
+  tick_conversion_tests();
   spin_wait_tests(word);
 
   if (failures) {

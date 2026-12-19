@@ -108,6 +108,20 @@ inline thread_local std::atomic<uint32_t> t_signals{0};  // lock-free: safe in a
 // Who waits, so one thread's different waits on the same index learn apart.
 enum class SpinSite : uint32_t { kMachRcv = 1, kWorker = 2 };
 
+// Nanoseconds as ticks of a timer counting freq a second (rounded up, so that many ticks last
+// at least ns), and ticks back as nanoseconds (rounded down); in 128 bits and held at
+// UINT64_MAX, so exact to the tick whatever freq is. A whole ticks-per-microsecond factor is
+// not: CNTFRQ need not be a whole number of MHz (19.2 MHz on many Qualcomm parts).
+constexpr uint64_t ns_to_ticks(uint64_t ns, uint64_t freq) {
+  const __uint128_t t = (static_cast<__uint128_t>(ns) * freq + 999999999) / 1000000000;
+  return t > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(t);
+}
+constexpr uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
+  if (!freq) return 0;
+  const __uint128_t ns = static_cast<__uint128_t>(ticks) * 1000000000 / freq;
+  return ns > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(ns);
+}
+
 // Before sleeping on *word (while it holds expect): watches it, if this thread's waits on
 // (site, key) are worth it, for up to g_spin_cap_us and never past *timeout_ns (null or
 // negative: none), which is shortened by the time spent. True: the word changed or a signal
