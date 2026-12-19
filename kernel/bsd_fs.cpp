@@ -362,6 +362,8 @@ struct CloneScratch {
 int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
+  // A copy of a file of the sealed System volume keeps the times the source reports.
+  d::sealed_volume_times(src, st);
   struct stat guest = st;
   d::apply_guest_mode(guest, src, -1, false);
   if (S_ISLNK(st.st_mode)) {
@@ -697,7 +699,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   Mount mnt = mount_of(guest_path);
   const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
-  if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+  if (sealed_sys) {
+    mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+    d::whole_second_times(st);         // as stat reports them (darwin.h)
+  }
   uint32_t flags = 0, document = 0;
   if (d::g_macos_ssv && (rc & 0x100000)) {
     AttrHold hold(st);

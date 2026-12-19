@@ -195,6 +195,29 @@ int main() {
         "Hardware flags survive a round trip and agree with descriptor policy");
   if (hfd >= 0) close(hfd);
   rmdir(hardware);
+  // A file of the sealed System volume reports whole-second times, as a Mac's does; one of
+  // the writable Data volume keeps its nanoseconds.
+  {
+    const struct timespec t[2] = {{1600000002, 123456789}, {1600000003, 987654321}};
+    struct stat ss{}, ds{};
+    check(utimensat(AT_FDCWD, sealed, t, 0) == 0 && utimensat(AT_FDCWD, datafile, t, 0) == 0 &&
+              stat(sealed, &ss) == 0 && stat(datafile, &ds) == 0,
+          "host times with nanoseconds set");
+    const long ctime_sec = ss.st_ctim.tv_sec;
+    darwin::sealed_volume_times(sealed, ss);
+    check(ss.st_atim.tv_sec == 1600000002 && ss.st_atim.tv_nsec == 0 && ss.st_mtim.tv_sec == 1600000003 &&
+              ss.st_mtim.tv_nsec == 0 && ss.st_ctim.tv_sec == ctime_sec && ss.st_ctim.tv_nsec == 0,
+          "sealed System volume times are whole seconds");
+    darwin::sealed_volume_times(datafile, ds);
+    check(ds.st_atim.tv_nsec == 123456789 && ds.st_mtim.tv_nsec == 987654321,
+          "Data volume times keep their nanoseconds");
+    darwin::g_macos_ssv = false;
+    struct stat is{};
+    stat(sealed, &is);
+    darwin::sealed_volume_times(sealed, is);
+    check(is.st_mtim.tv_nsec == 987654321, "an iOS guest's /System times keep their nanoseconds");
+    darwin::g_macos_ssv = true;
+  }
   check(darwin::set_guest_flags(datafile, -1, 0x20, false) == 0 &&
             darwin::get_guest_flags(datafile, -1, false) == 0x20,
         "writable Mac Data files keep guest flags");

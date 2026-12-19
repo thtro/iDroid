@@ -409,6 +409,16 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
+void whole_second_times(struct ::stat& st) {
+  st.st_atim.tv_nsec = 0;
+  st.st_mtim.tv_nsec = 0;
+  st.st_ctim.tv_nsec = 0;
+}
+
+void sealed_volume_times(const char* host_path, struct ::stat& st) {
+  if (is_macos_sealed_host_path(host_path)) whole_second_times(st);
+}
+
 bool (*g_read_only_folders)() = nullptr;
 bool (*g_on_attached_volume)(const char* host_path) = nullptr;
 
