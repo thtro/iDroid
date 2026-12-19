@@ -2,7 +2,9 @@
 
 #pragma once
 
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <cstdint>
 
@@ -12,6 +14,18 @@ namespace idroid::fileport {
 inline constexpr int kPrivate = 2000;
 inline constexpr rlim_t kOpenFiles = 32768;
 bool raise_open_files(rlimit& was, rlimit& now);
+
+// A descriptor ikernel keeps for itself goes above the guest's range: an exec closes the
+// guest's close-on-exec descriptors below kPrivate, a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT
+// all it is not told to keep, and a number left there can name a guest's file later. The
+// moved descriptor is close-on-exec; `fd` itself where it cannot be moved.
+inline int above_guest(int fd) {
+  if (fd < 0 || fd >= kPrivate) return fd;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
+  if (high < 0) return fd;
+  ::close(fd);
+  return high;
+}
 bool is_endpoint(int fd);
 bool is_internal_fd(int fd);
 

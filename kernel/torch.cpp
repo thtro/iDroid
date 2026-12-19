@@ -19,6 +19,7 @@
 #include <new>
 #include <vector>
 
+#include "fileport.h"
 #include "log.h"
 #include "shm.h"
 #include "signals.h"
@@ -476,6 +477,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       guest_fd = pair[1];
     }
   }
+  worker_fd = fileport::above_guest(worker_fd);  // the device thread's, not the guest's
   fcntl(worker_fd, F_SETFL, fcntl(worker_fd, F_GETFL) | O_NONBLOCK);
   if (nonblock) fcntl(guest_fd, F_SETFL, fcntl(guest_fd, F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(guest_fd, F_SETFD, 0);
@@ -493,7 +495,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   int wake = -1;
   uint32_t initial_gen = 0;
   if (accmode != O_WRONLY) {
-    wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     if (wake < 0) {
       const int err = errno;
       close(worker_fd);
