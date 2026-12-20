@@ -17,6 +17,14 @@ inline constexpr size_t kMax = 4096;
 // Set once at startup on hosts that allow openat2.
 inline bool g_direct_lookup = false;
 
+// Whether a name ends in a slash (but is not "/"): it asks for the directory its last component
+// names, so namei follows a last link whatever the call's flags say (and refuses it under
+// *_NOFOLLOW_ANY), and what it finds has to be a directory. The resolver drops the slash.
+inline bool names_directory(const char* guest) {
+  const size_t n = guest ? strlen(guest) : 0;
+  return n > 1 && guest[n - 1] == '/';
+}
+
 // Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
 inline char* append_u64(char* dst, char* end, uint64_t v) {
   char tmp[24];

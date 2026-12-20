@@ -37,6 +37,15 @@ static void result(const char* key, int r) {
   REC(key, "%d", r ? errno : 0);
 }
 
+// The mode of the folder Current leads to, and whether a call changed it (then put back).
+static const char* folder_mode(void) {
+  struct stat st;
+  if (fstatat(dir, "Versions/A", &st, 0)) return "gone";
+  if ((st.st_mode & 07777) == 0755) return "unchanged";
+  fchmodat(dir, "Versions/A", 0755, 0);
+  return "changed";
+}
+
 // The mode of the file the links lead to, and whether a call changed it.
 static const char* target_mode(void) {
   struct stat st;
@@ -86,6 +95,20 @@ int main(void) {
          fchownat(dir, "Versions/A/Binary", getuid(), getgid(), AT_SYMLINK_NOFOLLOW_ANY));
   result("fchownat through a link, nofollow any",
          fchownat(dir, "Versions/Current/Binary", getuid(), getgid(), AT_SYMLINK_NOFOLLOW_ANY));
+
+  // A name ending in a slash asks for the folder a last link names: it is followed whatever
+  // AT_SYMLINK_NOFOLLOW says, and with AT_SYMLINK_NOFOLLOW_ANY that is a link to refuse.
+  stat_at("fstatat folder link/, nofollow", "Current/", AT_SYMLINK_NOFOLLOW);
+  stat_at("fstatat folder link/, nofollow any", "Current/", AT_SYMLINK_NOFOLLOW_ANY);
+  result("faccessat folder link/, nofollow", faccessat(dir, "Current/", F_OK, AT_SYMLINK_NOFOLLOW));
+  result("faccessat folder link/, nofollow any", faccessat(dir, "Current/", F_OK, AT_SYMLINK_NOFOLLOW_ANY));
+  result("fchmodat folder link/, nofollow", fchmodat(dir, "Current/", 0700, AT_SYMLINK_NOFOLLOW));
+  REC("fchmodat folder link/, nofollow, folder", "%s", folder_mode());
+  result("fchmodat folder link/, nofollow any", fchmodat(dir, "Current/", 0700, AT_SYMLINK_NOFOLLOW_ANY));
+  REC("fchmodat folder link/, nofollow any, folder", "%s", folder_mode());
+  result("fchownat folder link/, nofollow", fchownat(dir, "Current/", getuid(), getgid(), AT_SYMLINK_NOFOLLOW));
+  result("fchownat folder link/, nofollow any",
+         fchownat(dir, "Current/", getuid(), getgid(), AT_SYMLINK_NOFOLLOW_ANY));
 
   const struct timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
   result("utimensat file, nofollow any", utimensat(dir, "Versions/A/Binary", times, AT_SYMLINK_NOFOLLOW_ANY));

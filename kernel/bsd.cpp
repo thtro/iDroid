@@ -3183,12 +3183,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // ditto and a bundle's copyfile ask with AT_SYMLINK_NOFOLLOW_ANY: a last link they are
       // told is a folder or a file is copied as one (a framework's Versions/Current, ...).
       const bool no_links = a[3] & d::AT_SYMLINK_NOFOLLOW_ANY_;
-      bool follow = !(a[3] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
+      const bool as_dir = path::names_directory(gstr(a[1]));
+      bool follow = as_dir || !(a[3] & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_));
       struct stat st;
       bool have_st = false;
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
                           follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
         return Sys::fail(e);
+      struct stat dst;
+      if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }
@@ -3207,8 +3210,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // resolver drops the slash, so it is looked for here.
       const char* asked = gstr(n == B_access ? a[0] : a[1]);
       if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
-      const size_t asked_len = strlen(asked);
-      const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
+      const bool as_dir = path::names_directory(asked);
       const bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
       int e = n == B_access ? path::resolve(asked, true, hp)
                             : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp, nullptr, nullptr, no_links);
