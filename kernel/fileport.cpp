@@ -323,11 +323,13 @@ void init(bool try_pidfd) {
 }
 
 void before_fork() {
+  making().lock();
   local_lock.lock();
   if (server >= 0) server_lock.lock();
 }
 
 void after_fork(bool child) {
+  making().unlock();
   if (server >= 0) {
     if (child) {
       close(server);

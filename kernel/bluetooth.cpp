@@ -282,7 +282,7 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   addr.sun_family = AF_UNIX;
   if (!socket_path || strlen(socket_path) >= sizeof addr.sun_path) return -1;
   strcpy(addr.sun_path, socket_path);
-  int fd = fileport::above_guest(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  int fd = fileport::host_fd([&] { return socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); });
   if (fd < 0) return -1;
   ucred peer{};
   socklen_t size = sizeof peer;
@@ -1029,7 +1029,13 @@ int open_endpoint(bool commands, int flags) {
   int fds[2];
   if (pipe2(fds, O_CLOEXEC)) return -1;
   int& worker = fds[commands ? 0 : 1];  // the worker's end, above the guest's descriptors
-  worker = fileport::above_guest(worker);
+  worker = fileport::host_fd([&] { return worker; });
+  if (worker < 0) {
+    const int error = errno;
+    close(fds[commands ? 1 : 0]);
+    errno = error;
+    return -1;
+  }
   if (!(flags & O_CLOEXEC)) fcntl(fds[commands ? 1 : 0], F_SETFD, 0);  // the guest's: only if asked
   // A stalled reader must not keep a worker alive after the session ends.
   if ((!commands && fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) ||

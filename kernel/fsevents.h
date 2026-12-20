@@ -78,6 +78,16 @@ inline void note(int fd) { watchers().note(fd); }
 inline void forget(int fd) { watchers().forget(fd); }
 inline bool watched(int fd) { return watchers().has(fd); }
 
+// The write ends of the pipes FSEVENTS_CLONE hands out: ikernel's own, kept open for the life
+// of the process so that a watcher's read waits for an event rather than finding EOF. An exec
+// keeps them (trap::kernel_fd), as it keeps a watcher the guest did not mark close-on-exec.
+inline Watchers& writers() {
+  static Watchers w;
+  return w;
+}
+inline void keep_writer(int fd) { writers().note(fd); }
+inline bool is_writer(int fd) { return writers().has(fd); }
+
 // A duplicated descriptor is the same watcher under two numbers: the new one becomes one and
 // the number it took stops being whatever it was, as with the descriptors kevent and necp keep.
 inline void fd_duplicated(int from, int to) {

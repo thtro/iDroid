@@ -237,7 +237,7 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
            gpu::is_host_pidfd(fd) ||
            kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
   }
-  return fd >= fileport::kPrivate;
+  return fd >= fileport::kPrivate && !fileport::guest_high(fd);
 }
 
 // proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.

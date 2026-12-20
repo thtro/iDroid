@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -1274,8 +1275,26 @@ int fcntl_flags_from_linux(int l) {
 
 void dev_synth_duplicated(int from, int to);
 
+// The guest's RLIMIT_NOFILE (B_getrlimit, B_setrlimit), kept apart from the host's: ikernel
+// places internal descriptors (log, inert control sockets, fileports) at high numbers
+// (>= 900, 2000+), and lowering the hard limit in an unprivileged process would permanently
+// break them. kInfinity until the guest sets one, the host's limit until then.
+std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity}, g_nofile_max{rlimit::kInfinity};
+
+// The size of the guest's descriptor table: the numbers below its soft limit.
+int guest_open_files() {
+  uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
+  if (cur == rlimit::kInfinity) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return INT_MAX;
+    cur = rl.rlim_cur;
+  }
+  return cur >= static_cast<uint64_t>(INT_MAX) ? INT_MAX : static_cast<int>(cur);
+}
+
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
+    fileport::set_guest_high(to, true);  // a dup the host numbered past ikernel's is the guest's
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
@@ -1355,14 +1374,21 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    // A number the guest names is below fileport::kPrivate, where ikernel's own begin: an exec
-    // closes the guest's close-on-exec descriptors there (close_on_exec), and a number above
-    // could name one of ikernel's. Past the table an F_DUPFD is EINVAL (XNU fcntl), a dup2
-    // EBADF. (A guest that fills the table is numbered above by the host, as before.)
+    // The guest's table ends at its RLIMIT_NOFILE: a lowest number from there is EINVAL, and
+    // none free below it EMFILE (XNU fcntl, fdalloc). The host skips ikernel's own numbers, so
+    // one it gives at fileport::kPrivate or above is a free one, and the guest's from then on.
     case 0:
-    case 67:
-      if (static_cast<int>(arg) >= fileport::kPrivate) return Sys::fail(d::EINVAL_);
-      return duplicated(fd, fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 67: {
+      const int limit = guest_open_files();
+      const int from = static_cast<int>(arg);
+      if (from >= limit) return Sys::fail(d::EINVAL_);
+      const int r = fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from);
+      if (r >= limit) {
+        close(r);
+        return Sys::fail(d::EMFILE_);
+      }
+      return duplicated(fd, r);
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
@@ -2534,28 +2560,43 @@ void reset_fd_slots_after_fork() {
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
-  return change_fd(fd, [&] { return close(fd); });
+  const int r = change_fd(fd, [&] { return close(fd); });
+  if (r == 0 || errno == EBADF) fileport::set_guest_high(fd, false);
+  return r;
 }
 
+// At fileport::kPrivate and above, a number one of ikernel's descriptors has is refused
+// (EBADF): only a free one or the guest's own can be replaced.
 int replace_guest_slot(int from, int to, int flags) {
-  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
+  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to) || fileport::kernel_slot_high(to)) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(to));
-  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  const int r = change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  if (r >= 0) fileport::set_guest_high(r, true);
+  return r;
 }
 
 bool kernel_fd(int fd) {
   return fd == kLogFd || fileport::is_endpoint(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
          gpu::is_host_pidfd(fd) || is_open_receiver(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
-         wifi::is_internal_fd(fd);
+         wifi::is_internal_fd(fd) || fsevents::is_writer(fd) || fileport::kernel_slot_high(fd);
 }
 
 // XNU's exec (fdt_exec) closes every descriptor marked close-on-exec. The image is replaced
 // inside this host process, so the host's own exec never does: close the guest's here, as
-// its close() would. ikernel's own are host close-on-exec too and stay.
+// its close() would. ikernel's own are host close-on-exec too and stay. Its threads make
+// theirs (fileport::host_fd) after the sweep or before it, never during.
 void close_on_exec() {
-  for (int fd = 0; fd < fileport::kPrivate; ++fd) {
+  std::unique_lock<std::shared_mutex> hold(fileport::making());
+  auto sweep = [](int fd) {
     const int flags = fcntl(fd, F_GETFD);
-    if (flags < 0 || !(flags & FD_CLOEXEC) || kernel_fd(fd)) continue;
+    if (flags < 0) {
+      fileport::set_guest_high(fd, false);
+      return;
+    }
+    if (!(flags & FD_CLOEXEC) || kernel_fd(fd)) return;
     kevent::fd_gone(fd);
     net_fd_closed(fd);
     fsevents::forget(fd);
@@ -2563,7 +2604,9 @@ void close_on_exec() {
     const int lo = net_lo_closing(fd);
     close_guest_slot(fd);
     net_lo_closed(lo);
-  }
+  };
+  for (int fd = 0; fd < fileport::kPrivate; ++fd) sweep(fd);
+  fileport::each_guest_high(sweep);  // past ikernel's first number, under a higher limit
 }
 
 namespace {
@@ -3018,9 +3061,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      // Past the table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.
-      if (to >= fileport::kPrivate) return Sys::fail(d::EBADF_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      // Past the guest's table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.
+      if (to >= guest_open_files()) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          fileport::kernel_slot_high(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3036,8 +3081,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to >= fileport::kPrivate) return Sys::fail(d::EBADF_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to >= guest_open_files()) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          fileport::kernel_slot_high(to))
+        return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3285,10 +3332,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
           int pfd[2];
           if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
-          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
-          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
+          // Keep the write end open so the fsevents reader thread blocks idle instead of
+          // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer where
+          // it cannot move), so neither an exec's sweep nor the guest closes it.
+          fsevents::keep_writer(fileport::above_guest(pfd[1]));
           int32_t rfd = pfd[0];
           memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
           fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
@@ -3552,11 +3599,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int r = rlimit::host_resource(which);
       if (r < 0) return Sys::fail(d::EINVAL_);
       struct rlimit rl;
-      // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
-      // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
-      // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity},
-          g_nofile_max{rlimit::kInfinity};
       // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
       // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
       constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;

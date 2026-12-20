@@ -163,6 +163,46 @@ int main(int argc, char** argv) {
   REC("F_DUPFD from 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
   setrlimit(RLIMIT_NOFILE, &was);
 
+  // Under a limit past 2500 the numbers up there are the guest's too (ikernel keeps its own
+  // from 2000): a dup2 names one, an F_DUPFD from an occupied 1999 finds the next free, and an
+  // exec closes those marked close-on-exec and keeps the others, as below 2000. With nothing
+  // free below a limit just past that one, an F_DUPFD is EMFILE.
+  struct rlimit wide = {4096, was.rlim_max};
+  REC("setrlimit 4096", "%d", setrlimit(RLIMIT_NOFILE, &wide));
+  errno = 0;
+  r = dup2(plain, 2500);
+  REC("dup2 to 2500 under 4096", "%d errno %d", r, errno);
+  REC("2500 flags", "%d", fcntl(2500, F_GETFD));
+  REC("FIOCLEX 2500", "%d", ioctl(2500, FIOCLEX));
+  r = dup2(plain, 2600);
+  REC("dup2 to 2600", "%d", r);
+  r = dup2(plain, 1999);
+  REC("dup2 to 1999", "%d", r);
+  const int above = fcntl(plain, F_DUPFD_CLOEXEC, 1999);
+  REC("F_DUPFD_CLOEXEC from 1999", "above 1999 %d, flags %d", above > 1999, fcntl(above, F_GETFD));
+  int high[] = {2500, 2600, 1999, above};
+  // 0 2500 close-on-exec, 1 2600 not, 2 1999 not, 3 the F_DUPFD_CLOEXEC one.
+  fork_exec("high fork+execv", high, 4);
+  spawn("high posix_spawn", high, 4, NULL, NULL);
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addinherit_np(&fa, 1);
+  posix_spawn_file_actions_addinherit_np(&fa, 2600);
+  spawn("high cloexec default", high, 4, &fa, &attr);
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&attr);
+  struct rlimit tight = {(rlim_t)above + 1, was.rlim_max};
+  REC("setrlimit past it", "%d", setrlimit(RLIMIT_NOFILE, &tight));
+  errno = 0;
+  r = fcntl(plain, F_DUPFD, 1999);
+  REC("F_DUPFD from 1999, none free", "%d errno %d", r < 0 ? -1 : 0, errno);
+  close(2500);
+  close(2600);
+  close(1999);
+  close(above);
+  setrlimit(RLIMIT_NOFILE, &was);
+
   // The parent's ends stay as they were.
   REC("parent after", "%d %d", fcntl(byfcntl, F_GETFD), fcntl(p[1], F_GETFD));
 

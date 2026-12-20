@@ -189,6 +189,9 @@ void set_input_sink(InputSink sink);
 bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
+// The panel's and the speaker's listeners and clients, which a forked child closes.
+void links_before_fork();
+void links_after_fork(bool child);
 
 // Serves the torch link from the first process. Status goes to and requests come from
 // kernel/torch.h.
