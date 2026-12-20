@@ -339,8 +339,10 @@ static void placing_race() {
 int main() {
   rlimit was, now;
   assert(fileport::raise_open_files(was, now));
+  // A larger soft limit comes down to kOpenFiles (ikernel's record of its own descriptors
+  // ends there); the hard limit stays.
   if (was.rlim_cur >= fileport::kOpenFiles)
-    assert(now.rlim_cur == was.rlim_cur && now.rlim_max == was.rlim_max);
+    assert(now.rlim_cur == fileport::kOpenFiles && now.rlim_max == was.rlim_max);
   placing_race();
   shm::init();
   limits(1024, 1024);

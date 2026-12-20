@@ -214,13 +214,19 @@ static void* events(void* arg) {
 
 // F_DUPFD under a limit the guest lowered (below the system's own): the system cannot
 // number it past that limit, so it finds the lowest free number first.
+static atomic_int g_dups, g_dup_errno;
+
 static void* dups(void* arg) {
   int src = *(int*)arg;
   while (!atomic_load(&g_stop)) {
     int fd = fcntl(src, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) continue;
+    if (fd < 0) {  // none should fail: the limit leaves room
+      atomic_store(&g_dup_errno, errno);
+      break;
+    }
     made(fd);
     close(fd);
+    atomic_fetch_add(&g_dups, 1);
   }
   return NULL;
 }
@@ -263,12 +269,18 @@ int main(int argc, char** argv) {
   fcntl(pair[1], F_SETFD, FD_CLOEXEC);
 
   // Every number below 2000 taken (close-on-exec, so the new images do not have them).
-  // A limit of the guest's own, room for the 2000 and the made ones, and below the system's.
+  // A limit of the guest's own, room for the 2000 and the made ones, and below the system's
+  // (ikernel's host table is 32768): the dups thread's F_DUPFD takes the lowered-limit path.
   struct rlimit nofile;
   getrlimit(RLIMIT_NOFILE, &nofile);
-  if (nofile.rlim_max >= 8192) {
-    nofile.rlim_cur = 8192;
-    setrlimit(RLIMIT_NOFILE, &nofile);
+  if (nofile.rlim_max < 8192) {
+    printf("hard limit %llu: too low for a limit of 8192\n", (unsigned long long)nofile.rlim_max);
+    return 1;
+  }
+  nofile.rlim_cur = 8192;
+  if (setrlimit(RLIMIT_NOFILE, &nofile)) {
+    printf("setrlimit 8192: errno %d\n", errno);
+    return 1;
   }
   static int fill[2100];
   int nfill = 0;
@@ -323,6 +335,11 @@ int main(int argc, char** argv) {
     }
   }
   atomic_store(&g_stop, 1);
+  if (atomic_load(&g_dup_errno) || !atomic_load(&g_dups)) {
+    printf("F_DUPFD under the lowered limit: %d made, errno %d\n", atomic_load(&g_dups),
+           atomic_load(&g_dup_errno));
+    failed = 1;
+  }
   if (failed) return 1;
   puts("done");
   fflush(stdout);
