@@ -2672,6 +2672,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
+      // Where Android denied a hard link, link_fallback made the WebKit cache's hash and records
+      // links to one body. Such a link stands for the file the hard link would have named, so
+      // the body is linked again, whatever AT_SYMLINK_FOLLOW says.
+      char alias[path::kMax];
+      if (!follow && path::blob_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
         return true;

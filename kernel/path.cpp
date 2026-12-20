@@ -570,6 +570,16 @@ int link_fallback(const char* src, const char* dst, int error) {
   return error;
 }
 
+bool blob_alias(const char* name, char* body) {
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' || !webkit_cache_dir(name + g_root_len))
+    return false;
+  struct stat st;
+  if (lstat(name, &st) || !S_ISLNK(st.st_mode) || resolve(name + g_root_len, true, body)) return false;
+  // The body is in the same cache's Blobs/.idroid, where publish_blob put it.
+  const char* backing = strstr(body, "/Blobs/.idroid/");
+  return backing && !strncmp(body, name, backing - body);
+}
+
 int unlink_file(const char* name) {
   if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' ||
       !webkit_cache_dir(name + g_root_len) ||
