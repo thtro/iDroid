@@ -4,7 +4,6 @@
 
 #include <fcntl.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -80,46 +79,6 @@ inline void renew_after_fork() {
   new (&placing()) std::shared_mutex();
 }
 
-// Where no number above the guest's range is free (a host limit at or below kPrivate, or
-// all of them taken), a helper's descriptor stays in the guest's range, recorded with the
-// file it names (keep_low). The sweeps leave a number that still names that file
-// (kept_low, in trap::kernel_fd). Once ikernel closes it and the guest gets the number, the
-// number names another file, and is the guest's again.
-struct LowRecord {
-  struct Entry {
-    bool set = false;
-    dev_t dev = 0;
-    ino_t ino = 0;
-  };
-  std::mutex lock;
-  Entry at[kPrivate];
-};
-
-inline LowRecord& low_record() {
-  static LowRecord record;
-  return record;
-}
-
-inline void keep_low(int fd) {
-  struct stat st;
-  if (fd < 0 || fd >= kPrivate || fstat(fd, &st)) return;
-  LowRecord& r = low_record();
-  std::lock_guard<std::mutex> hold(r.lock);
-  r.at[fd] = {true, st.st_dev, st.st_ino};
-}
-
-inline bool kept_low(int fd) {
-  if (fd < 0 || fd >= kPrivate) return false;
-  LowRecord& r = low_record();
-  LowRecord::Entry was;
-  {
-    std::lock_guard<std::mutex> hold(r.lock);
-    was = r.at[fd];
-  }
-  struct stat st;
-  return was.set && !fstat(fd, &st) && st.st_dev == was.dev && st.st_ino == was.ino;
-}
-
 inline int close_own(int fd) {
   std::shared_lock<std::shared_mutex> hold(making());
   disown(fd);
@@ -144,8 +103,8 @@ class Placing {
 // exec closes the guest's close-on-exec descriptors below kPrivate, a spawn's
 // POSIX_SPAWN_CLOEXEC_DEFAULT all it is not told to keep, and a number left there can name
 // a guest's file later. The moved descriptor is close-on-exec. Where no number up there is
-// free (a host limit at or below kPrivate, or all of them taken), `fd` stays where it is,
-// recorded (keep_low).
+// free (a host limit at or below kPrivate, or all of them taken), `fd` stays where it is.
+// Either way it is recorded as ikernel's (own).
 inline int move_up(int fd) {
   if (fd < 0) return fd;
   if (fd >= kPrivate) {
@@ -154,7 +113,7 @@ inline int move_up(int fd) {
   }
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (high < 0) {
-    keep_low(fd);
+    own(fd);
     return fd;
   }
   ::close(fd);

@@ -269,17 +269,19 @@ int main(int argc, char** argv) {
   fcntl(pair[1], F_SETFD, FD_CLOEXEC);
 
   // Every number below 2000 taken (close-on-exec, so the new images do not have them).
-  // A limit of the guest's own, room for the 2000 and the made ones, and below the system's
-  // (ikernel's host table is 32768): the dups thread's F_DUPFD takes the lowered-limit path.
+  // A limit of the guest's own, room for the 2000 and the made ones, and below the one it
+  // starts with (the host's, at most 32768): the dups thread's F_DUPFD then takes the
+  // lowered-limit path, which only a limit under the host's does.
   struct rlimit nofile;
   getrlimit(RLIMIT_NOFILE, &nofile);
-  if (nofile.rlim_max < 8192) {
-    printf("hard limit %llu: too low for a limit of 8192\n", (unsigned long long)nofile.rlim_max);
+  const rlim_t want = nofile.rlim_cur - 1 < 8192 ? nofile.rlim_cur - 1 : 8192;
+  if (want < 3000) {
+    printf("limit %llu: no room for a lower one of at least 3000\n", (unsigned long long)nofile.rlim_cur);
     return 1;
   }
-  nofile.rlim_cur = 8192;
+  nofile.rlim_cur = want;
   if (setrlimit(RLIMIT_NOFILE, &nofile)) {
-    printf("setrlimit 8192: errno %d\n", errno);
+    printf("setrlimit %llu: errno %d\n", (unsigned long long)want, errno);
     return 1;
   }
   static int fill[2100];

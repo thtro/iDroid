@@ -246,19 +246,18 @@ static void limits(rlim_t soft, rlim_t hard) {
       read_only();
       // A helper's descriptor goes above the guest's range.
       const int high = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
-      assert(high >= fileport::kPrivate);
-      close(high);
+      assert(high >= fileport::kPrivate && fileport::kernel_owned(high));
+      fileport::close_own(high);
     } else {
       int fd = open("/dev/null", O_RDONLY);
       assert(fd >= 0 && !fileport::keep(fd) && errno == EINVAL);
       // No number above the guest's range: a helper's descriptor stays where it was made,
-      // kept from the sweeps while it names the same file, and the guest's once it does not.
+      // recorded as ikernel's until ikernel closes it, and the guest's number after that.
       const int kept = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
-      assert(kept >= 0 && kept < fileport::kPrivate && fileport::kept_low(kept));
-      close(kept);
-      assert(!fileport::kept_low(kept));
+      assert(kept >= 0 && kept < fileport::kPrivate && fileport::kernel_owned(kept));
+      fileport::close_own(kept);
       const int guest = socket(AF_UNIX, SOCK_STREAM, 0);
-      assert(guest == kept && !fileport::kept_low(guest));
+      assert(guest == kept && !fileport::kernel_owned(guest));
       close(guest);
       close(fd);
     }
