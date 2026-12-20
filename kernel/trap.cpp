@@ -132,6 +132,7 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  note_new_fds(n, a, r);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

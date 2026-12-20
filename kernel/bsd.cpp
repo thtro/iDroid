@@ -1281,20 +1281,22 @@ void dev_synth_duplicated(int from, int to);
 // break them. kInfinity until the guest sets one, the host's limit until then.
 std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity}, g_nofile_max{rlimit::kInfinity};
 
+// This process's own table: the numbers below the host's soft limit.
+int host_open_files() {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur >= static_cast<rlim_t>(INT_MAX)) return INT_MAX;
+  return static_cast<int>(rl.rlim_cur);
+}
+
 // The size of the guest's descriptor table: the numbers below its soft limit.
 int guest_open_files() {
-  uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
-  if (cur == rlimit::kInfinity) {
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return INT_MAX;
-    cur = rl.rlim_cur;
-  }
+  const uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
+  if (cur == rlimit::kInfinity) return host_open_files();
   return cur >= static_cast<uint64_t>(INT_MAX) ? INT_MAX : static_cast<int>(cur);
 }
 
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
-    fileport::set_guest_high(to, true);  // a dup the host numbered past ikernel's is the guest's
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
     fsevents::fd_duplicated(from, to);
@@ -1382,12 +1384,31 @@ Sys do_fcntl(const uint64_t* a) {
       const int limit = guest_open_files();
       const int from = static_cast<int>(arg);
       if (from >= limit) return Sys::fail(d::EINVAL_);
-      const int r = fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from);
-      if (r >= limit) {
-        close(r);
-        return Sys::fail(d::EMFILE_);
-      }
-      return duplicated(fd, r);
+      return duplicated(fd, fileport::guest_dup([&] {
+        // Under the host's own limit the host numbers nothing past the guest's.
+        if (limit >= host_open_files()) return fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from);
+        // Under a lower one of the guest's, a placeholder finds the number first: a duplicate
+        // of the file made only to be closed again would drop the process's POSIX record
+        // locks on it (Linux drops them at any close of the file).
+        if (fcntl(fd, F_GETFD) < 0) return -1;
+        const int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (null < 0) return -1;
+        const int hole = fcntl(null, F_DUPFD_CLOEXEC, from);
+        close(null);
+        if (hole < 0) return -1;
+        if (hole >= limit) {
+          close(hole);
+          errno = EMFILE;
+          return -1;
+        }
+        if (dup3(fd, hole, cmd == 0 ? 0 : O_CLOEXEC) < 0) {
+          const int error = errno;
+          close(hole);
+          errno = error;
+          return -1;
+        }
+        return hole;
+      }));
     }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
@@ -2557,13 +2578,24 @@ void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
 }
 
-int close_guest_slot(int fd) {
+// A guest's number at fileport::kPrivate or above stops being the guest's with its close,
+// under fileport::making() as it became one (fileport::guest_dup): a fork copies both or
+// neither. The exec's sweeps hold making() already (close_swept_slot).
+int close_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
   const int r = change_fd(fd, [&] { return close(fd); });
   if (r == 0 || errno == EBADF) fileport::set_guest_high(fd, false);
   return r;
 }
+
+int close_guest_slot(int fd) {
+  if (fd < fileport::kPrivate) return close_slot(fd);
+  std::shared_lock<std::shared_mutex> hold(fileport::making());
+  return close_slot(fd);
+}
+
+int close_swept_slot(int fd) { return close_slot(fd); }
 
 // At fileport::kPrivate and above, a number one of ikernel's descriptors has is refused
 // (EBADF): only a free one or the guest's own can be replaced.
@@ -2572,10 +2604,43 @@ int replace_guest_slot(int from, int to, int flags) {
     errno = EBADF;
     return -1;
   }
-  Hold guard(fd_slot(to));
-  const int r = change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
-  if (r >= 0) fileport::set_guest_high(r, true);
-  return r;
+  return fileport::guest_dup([&] {
+    Hold guard(fd_slot(to));
+    return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  });
+}
+
+// A descriptor the host numbered at fileport::kPrivate or above for one of the guest's own
+// opens (every number below taken) is the guest's too. Recorded once the call returns: a
+// fork in between leaves the child a copy it does not know of, which its exec keeps.
+void note_new_fds(int n, const uint64_t* a, const Sys& r) {
+  if (r.err) return;
+  auto note = [](uint64_t fd) {
+    if (fd >= static_cast<uint64_t>(fileport::kPrivate) && fd < static_cast<uint64_t>(fileport::kGuestHighEnd))
+      fileport::set_guest_high(static_cast<int>(fd), true);
+  };
+  switch (n) {
+    case B_open: case B_open_nocancel: case B_openat: case B_openat_nocancel: case B_open_extended:
+    case B_open_dprotected_np: case B_openat_dprotected_np: case B_guarded_open_np:
+    case B_guarded_open_dprotected_np: case B_openbyid_np: case B_socket: case B_accept:
+    case B_accept_nocancel: case B_kqueue: case B_guarded_kqueue_np: case B_shm_open: case B_sem_open:
+    case B_fileport_makefd: case B_peeloff:
+      note(r.v0);
+      return;
+    case B_pipe:
+      note(r.v0);
+      note(r.v1);
+      return;
+    case B_socketpair: {
+      int32_t fds[2];
+      if (copy_in(fds, a[3], sizeof fds)) {
+        note(static_cast<uint32_t>(fds[0]));
+        note(static_cast<uint32_t>(fds[1]));
+      }
+      return;
+    }
+    default: return;
+  }
 }
 
 bool kernel_fd(int fd) {
@@ -2602,7 +2667,7 @@ void close_on_exec() {
     fsevents::forget(fd);
     dev_synth_drop(fd);
     const int lo = net_lo_closing(fd);
-    close_guest_slot(fd);
+    close_slot(fd);
     net_lo_closed(lo);
   };
   for (int fd = 0; fd < fileport::kPrivate; ++fd) sweep(fd);
@@ -3058,7 +3123,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
     case B_open_extended: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
+    case B_dup: return duplicated(static_cast<int>(a[0]), fileport::guest_dup([&] { return dup(static_cast<int>(a[0])); }));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       // Past the guest's table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.

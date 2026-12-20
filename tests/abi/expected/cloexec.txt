@@ -48,8 +48,15 @@ high cloexec default 0: closed
 high cloexec default 1: open, close-on-exec 0
 high cloexec default 2: closed
 high cloexec default 3: closed
+open past 1999: 1
+dup2 onto it: 1
+FIOCLEX it: 0
+open past 1999 0: closed
+lock the file: 0
 setrlimit past it: 0
 F_DUPFD from 1999, none free: -1 errno 24
+F_DUPFD of the locked file, none free: -1 errno 24
+lock after EMFILE: held 1
 parent after: 1 1
 spawn waiter: 0
 read after exec: 0

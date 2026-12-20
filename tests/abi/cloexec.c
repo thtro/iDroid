@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,11 +194,51 @@ int main(int argc, char** argv) {
   spawn("high cloexec default", high, 4, &fa, &attr);
   posix_spawn_file_actions_destroy(&fa);
   posix_spawnattr_destroy(&attr);
+  // An open the system numbers past 1999 (every number below taken) is the guest's as well: a
+  // dup2 replaces it, and an exec closes it once it is close-on-exec.
+  static int opened[2100];
+  int nopened = 0, past = -1;
+  while (nopened < 2100) {
+    int f = open("/dev/null", O_RDONLY);
+    if (f < 0) break;
+    opened[nopened++] = f;
+    if (f > 1999) {
+      past = f;
+      break;
+    }
+  }
+  REC("open past 1999", "%d", past > 1999);
+  REC("dup2 onto it", "%d", past > 1999 && dup2(plain, past) == past);
+  REC("FIOCLEX it", "%d", ioctl(past, FIOCLEX));
+  int pastv[] = {past};
+  fork_exec("open past 1999", pastv, 1);
+  for (int i = 0; i < nopened; ++i) close(opened[i]);
+
+  // A record lock on a file outlives a failed F_DUPFD of its descriptor: no duplicate of the
+  // file was made and closed (Linux drops a process's locks on a file at any close of it).
+  char lockname[] = "/tmp/cloexec-lock.XXXXXX";
+  int locked = mkstemp(lockname);
+  struct flock lk = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  REC("lock the file", "%d", locked >= 0 ? fcntl(locked, F_SETLK, &lk) : -1);
   struct rlimit tight = {(rlim_t)above + 1, was.rlim_max};
   REC("setrlimit past it", "%d", setrlimit(RLIMIT_NOFILE, &tight));
   errno = 0;
   r = fcntl(plain, F_DUPFD, 1999);
   REC("F_DUPFD from 1999, none free", "%d errno %d", r < 0 ? -1 : 0, errno);
+  errno = 0;
+  r = fcntl(locked, F_DUPFD, 1999);
+  REC("F_DUPFD of the locked file, none free", "%d errno %d", r < 0 ? -1 : 0, errno);
+  fflush(stdout);
+  pid_t checker = fork();
+  if (checker == 0) {  // another process asks who holds the file
+    struct flock q = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    _exit(fcntl(locked, F_GETLK, &q) == 0 && q.l_type == F_WRLCK && q.l_pid == getppid() ? 0 : 1);
+  }
+  int checked = -1;
+  REC("lock after EMFILE", "held %d",
+      checker > 0 && waitpid(checker, &checked, 0) == checker && WIFEXITED(checked) && !WEXITSTATUS(checked));
+  close(locked);
+  unlink(lockname);
   close(2500);
   close(2600);
   close(1999);
@@ -221,7 +263,14 @@ int main(int argc, char** argv) {
   close(p[1]);
   char c;
   REC("spawn waiter", "%d", err);
-  REC("read after exec", "%zd", read(p[0], &c, 1));
+  // Bounded: a write end the exec kept would leave the read waiting for good.
+  struct pollfd ready = {p[0], POLLIN, 0};
+  if (poll(&ready, 1, 20000) == 1) {
+    REC("read after exec", "%zd", read(p[0], &c, 1));
+  } else {
+    REC("read after exec", "timed out");
+    if (!err) kill(pid, SIGKILL);
+  }
   close(in[1]);
   int st = 0;
   REC("waiter ended", "%d", !err && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
