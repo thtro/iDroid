@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -40,20 +41,61 @@ inline std::shared_mutex& making() {
   return m;
 }
 
+// Where no number above the guest's range is free (a host limit at or below kPrivate, or
+// all of them taken), a helper's descriptor stays in the guest's range, recorded with the
+// file it names (keep_low). The sweeps leave a number that still names that file
+// (kept_low, in trap::kernel_fd). Once ikernel closes it and the guest gets the number, the
+// number names another file, and is the guest's again.
+struct LowRecord {
+  struct Entry {
+    bool set = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+  };
+  std::mutex lock;
+  Entry at[kPrivate];
+};
+
+inline LowRecord& low_record() {
+  static LowRecord record;
+  return record;
+}
+
+inline void keep_low(int fd) {
+  struct stat st;
+  if (fd < 0 || fd >= kPrivate || fstat(fd, &st)) return;
+  LowRecord& r = low_record();
+  std::lock_guard<std::mutex> hold(r.lock);
+  r.at[fd] = {true, st.st_dev, st.st_ino};
+}
+
+inline bool kept_low(int fd) {
+  if (fd < 0 || fd >= kPrivate) return false;
+  LowRecord& r = low_record();
+  LowRecord::Entry was;
+  {
+    std::lock_guard<std::mutex> hold(r.lock);
+    was = r.at[fd];
+  }
+  struct stat st;
+  return was.set && !fstat(fd, &st) && st.st_dev == was.dev && st.st_ino == was.ino;
+}
+
 // A descriptor for one of ikernel's own threads (a host link's listener, client, wake-up or
 // lock file, a device's worker end): `make` creates it and it comes back above the guest's
-// range. -1 with errno set where `make` fails, or where no number is free up there (EMFILE):
-// a thread whose descriptor stayed in the guest's range would close or poll whatever file
-// the guest has under that number once an exec swept it. `make` must not wait.
+// range, or recorded where it is (keep_low) where no number up there is free. -1 with errno
+// set where `make` fails. `make` must not wait.
 template <class Make>
 int host_fd(Make&& make) {
   std::shared_lock<std::shared_mutex> hold(making());
   const int fd = make();
   if (fd < 0 || fd >= kPrivate) return fd;
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
-  const int error = errno;
+  if (high < 0) {
+    keep_low(fd);
+    return fd;
+  }
   ::close(fd);
-  if (high < 0) errno = error == EINVAL ? EMFILE : error;
   return high;
 }
 

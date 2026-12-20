@@ -2691,7 +2691,7 @@ void close_exec_pipes() {
 bool kernel_fd(int fd) {
   return fd == kLogFd || fileport::is_endpoint(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
          gpu::is_host_pidfd(fd) || is_open_receiver(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
-         wifi::is_internal_fd(fd) || fsevents::is_writer(fd);
+         wifi::is_internal_fd(fd) || fsevents::is_writer(fd) || fileport::kept_low(fd);
 }
 
 // XNU's exec (fdt_exec) closes every descriptor marked close-on-exec. The image is replaced

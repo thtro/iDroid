@@ -240,9 +240,23 @@ static void limits(rlim_t soft, rlim_t hard) {
     if (now.rlim_cur > fileport::kPrivate) {
       assert(fileport::is_endpoint(fileport::kPrivate));
       read_only();
+      // A helper's descriptor goes above the guest's range.
+      const int high = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+      assert(high >= fileport::kPrivate);
+      close(high);
     } else {
       int fd = open("/dev/null", O_RDONLY);
       assert(fd >= 0 && !fileport::keep(fd) && errno == EINVAL);
+      // No number above the guest's range: a helper's descriptor stays where it was made,
+      // kept from the sweeps while it names the same file, and the guest's once it does not.
+      const int kept = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+      assert(kept >= 0 && kept < fileport::kPrivate && fileport::kept_low(kept));
+      close(kept);
+      assert(!fileport::kept_low(kept));
+      const int guest = socket(AF_UNIX, SOCK_STREAM, 0);
+      assert(guest == kept && !fileport::kept_low(guest));
+      close(guest);
+      close(fd);
     }
     _exit(0);
   }
