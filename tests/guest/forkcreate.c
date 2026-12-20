@@ -79,6 +79,14 @@ static int check(const char* log) {
 
 static struct sockaddr_in g_addr;  // a loopback listener: shell targets can refuse a path socket
 
+// Closes a connection by reset (SO_LINGER 0), so that neither end leaves its port in
+// TIME_WAIT: a test that runs after this one may need a port from the same range.
+static void reset_close(int fd) {
+  struct linger now = {1, 0};
+  setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+  close(fd);
+}
+
 static void* acceptor(void* arg) {
   int ls = *(int*)arg;
   while (!atomic_load(&g_stop)) {
@@ -86,7 +94,7 @@ static void* acceptor(void* arg) {
     if (c < 0) continue;
     fcntl(c, F_SETFD, FD_CLOEXEC);
     made(c);
-    close(c);
+    reset_close(c);
   }
   return NULL;
 }
@@ -99,8 +107,8 @@ static void* connector(void* arg) {
     fcntl(s, F_SETFD, FD_CLOEXEC);
     made(s);
     connect(s, (struct sockaddr*)&g_addr, sizeof g_addr);
-    close(s);
-    usleep(200);
+    reset_close(s);
+    usleep(2000);
   }
   return NULL;
 }
