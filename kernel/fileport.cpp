@@ -257,10 +257,17 @@ bool can_duplicate() {
 
 // Android init normally supplies this limit. Linux shells and containers
 // often start with only 1024, too few for even the first private queue.
+// A larger soft limit is brought down to kOpenFiles: every descriptor then
+// has a number that ikernel's record of its own (kOwnEnd) covers.
 bool raise_open_files(rlimit& was, rlimit& now) {
   if (getrlimit(RLIMIT_NOFILE, &was)) return false;
   now = was;
-  if (was.rlim_cur >= kOpenFiles) return true;
+  if (was.rlim_cur == kOpenFiles) return true;
+  if (was.rlim_cur > kOpenFiles) {
+    rlimit want{kOpenFiles, was.rlim_max};
+    setrlimit(RLIMIT_NOFILE, &want);
+    return getrlimit(RLIMIT_NOFILE, &now) == 0;
+  }
   rlimit want{kOpenFiles, was.rlim_max > kOpenFiles ? was.rlim_max : kOpenFiles};
   if (setrlimit(RLIMIT_NOFILE, &want) && was.rlim_max < kOpenFiles) {
     // Raising the hard limit may be denied even to uid 0 in a container.

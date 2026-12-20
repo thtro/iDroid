@@ -2,7 +2,8 @@
 
 // Descriptors made while another thread forks: with every number below 2000 taken, threads
 // keep making close-on-exec descriptors past it (a loopback accept, a descriptor received with
-// SCM_RIGHTS, a FIFO's open that waits, a PF_SYSTEM event socket, pipe2) while the main
+// SCM_RIGHTS, a FIFO's open that waits, a PF_SYSTEM event socket, pipe2, F_DUPFD under a
+// limit of the guest's own) while the main
 // thread forks and execs. Each made descriptor's file goes to a log, which the new image
 // checks its descriptors against: whatever the moment the fork copied one, it is the
 // guest's there (see check). Then the main thread forks alone, many times, beside threads
@@ -203,6 +204,19 @@ static void* events(void* arg) {
   return NULL;
 }
 
+// F_DUPFD under a limit the guest lowered (below the system's own): the system cannot
+// number it past that limit, so it finds the lowest free number first.
+static void* dups(void* arg) {
+  int src = *(int*)arg;
+  while (!atomic_load(&g_stop)) {
+    int fd = fcntl(src, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) continue;
+    made(fd);
+    close(fd);
+  }
+  return NULL;
+}
+
 static void* pipes(void* arg) {
   (void)arg;
   while (!atomic_load(&g_stop)) {
@@ -241,10 +255,11 @@ int main(int argc, char** argv) {
   fcntl(pair[1], F_SETFD, FD_CLOEXEC);
 
   // Every number below 2000 taken (close-on-exec, so the new images do not have them).
+  // A limit of the guest's own, room for the 2000 and the made ones, and below the system's.
   struct rlimit nofile;
   getrlimit(RLIMIT_NOFILE, &nofile);
-  if (nofile.rlim_cur < 4096) {
-    nofile.rlim_cur = 4096;
+  if (nofile.rlim_max >= 8192) {
+    nofile.rlim_cur = 8192;
     setrlimit(RLIMIT_NOFILE, &nofile);
   }
   static int fill[2100];
@@ -256,7 +271,7 @@ int main(int argc, char** argv) {
     if (fd >= 1999) break;
   }
 
-  pthread_t t[8];
+  pthread_t t[9];
   pthread_create(&t[0], NULL, acceptor, &ls);
   pthread_create(&t[1], NULL, connector, NULL);
   pthread_create(&t[2], NULL, receiver, &pair[0]);
@@ -267,6 +282,7 @@ int main(int argc, char** argv) {
   }
   pthread_create(&t[6], NULL, events, NULL);
   pthread_create(&t[7], NULL, pipes, NULL);
+  pthread_create(&t[8], NULL, dups, &pair[1]);
 
   int failed = 0;
   for (int i = 0; i < 300 && !failed; ++i) {

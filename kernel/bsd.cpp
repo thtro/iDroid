@@ -1435,24 +1435,29 @@ Sys do_fcntl(const uint64_t* a) {
       // number; only below `from` does it look further. All under g_open_lock, which fork
       // takes (open_before_fork) and a guest's dup2 or close onto the number waits for
       // (change_fd): neither sees the placeholder.
-      Hold hold(g_open_lock);
-      if (fcntl(fd, F_GETFD) < 0) return host(-1);
-      int hole = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      if (hole >= 0 && hole < from) {
-        const int above = fcntl(hole, F_DUPFD_CLOEXEC, from);
-        close(hole);
-        hole = above;
-      }
-      if (hole < 0) return host(-1);
-      if (hole >= limit) {
-        close(hole);
-        return Sys::fail(d::EMFILE_);
-      }
-      if (dup3(fd, hole, cmd == 0 ? 0 : O_CLOEXEC) < 0) {
-        const int error = errno;
-        close(hole);
-        errno = error;
-        return host(-1);
+      // Only the placeholder's step is under the lock: duplicated() below takes locks that
+      // fork takes before g_open_lock (necp_before_fork).
+      int hole;
+      {
+        Hold hold(g_open_lock);
+        if (fcntl(fd, F_GETFD) < 0) return host(-1);
+        hole = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (hole >= 0 && hole < from) {
+          const int above = fcntl(hole, F_DUPFD_CLOEXEC, from);
+          close(hole);
+          hole = above;
+        }
+        if (hole < 0) return host(-1);
+        if (hole >= limit) {
+          close(hole);
+          return Sys::fail(d::EMFILE_);
+        }
+        if (dup3(fd, hole, cmd == 0 ? 0 : O_CLOEXEC) < 0) {
+          const int error = errno;
+          close(hole);
+          errno = error;
+          return host(-1);
+        }
       }
       return duplicated(fd, hole);
     }
@@ -3872,7 +3877,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (r == RLIMIT_NOFILE) {
         uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
         if (cur != rlimit::kInfinity) {
-          rl.rlim_cur = cur;
+          // As guest_open_files: the table ends at fileport::kOwnEnd whatever the guest set.
+          rl.rlim_cur = std::min<uint64_t>(cur, fileport::kOwnEnd);
           rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
           return copy_out(a[1], &rl, sizeof rl) ? Sys::ok() : Sys::fail(d::EFAULT_);
         }
