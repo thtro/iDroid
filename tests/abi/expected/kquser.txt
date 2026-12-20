@@ -18,4 +18,10 @@ delete: 0
 deleted: poll 0 readable 0 select 0
 level delivery: 1
 still active: poll 1 readable 1 select 1
+watch inner: 0
+first edge: change 0 events 1
+second edge: change 0 events 0
+drain inner: 2
+refill inner: 0
+refill edge: 1
 end: reached

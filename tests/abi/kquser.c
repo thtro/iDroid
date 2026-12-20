@@ -64,12 +64,35 @@ static void queue_readiness(void) {
   close(alias);
 }
 
+static void nested_readiness(void) {
+  int inner = kqueue(), outer = kqueue();
+  struct timespec wait = {.tv_sec = 1};
+  struct kevent ev;
+  EV_SET(&ev, inner, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  REC("watch inner", "%d", kevent(outer, &ev, 1, NULL, 0, NULL));
+  // Consume each observer notification without draining the inner queue.
+  for (int i = 1; i <= 2; ++i) {
+    EV_SET(&ev, i, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, NULL);
+    int change = kevent(inner, &ev, 1, NULL, 0, NULL);
+    int n = kevent(outer, NULL, 0, &ev, 1, &wait);
+    REC(i == 1 ? "first edge" : "second edge", "change %d events %d", change, n);
+  }
+  struct kevent pending[2];
+  REC("drain inner", "%d", kevent(inner, NULL, 0, pending, 2, &wait));
+  EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  REC("refill inner", "%d", kevent(inner, &ev, 1, NULL, 0, NULL));
+  REC("refill edge", "%d", kevent(outer, NULL, 0, &ev, 1, &wait));
+  close(outer);
+  close(inner);
+}
+
 int main(void) {
   trigger("clear on registration", EV_CLEAR, 0);
   trigger("clear on update", 0, EV_CLEAR);
   trigger("both", EV_CLEAR, EV_CLEAR);
   trigger("neither", 0, 0);
   queue_readiness();
+  nested_readiness();
   ABI_END();
   return 0;
 }
