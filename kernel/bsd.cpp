@@ -1326,11 +1326,15 @@ int host_open_files() {
   return static_cast<int>(rl.rlim_cur);
 }
 
-// The size of the guest's descriptor table: the numbers below its soft limit.
+// The size of the guest's descriptor table: the numbers below its soft limit, and below
+// fileport::kOwnEnd (32768), where ikernel's record of its own descriptors ends (XNU caps the
+// table at kern.maxfilesperproc the same way).
 int guest_open_files() {
   const uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
-  if (cur == rlimit::kInfinity) return host_open_files();
-  return cur >= static_cast<uint64_t>(INT_MAX) ? INT_MAX : static_cast<int>(cur);
+  const int limit = cur == rlimit::kInfinity                 ? host_open_files()
+                    : cur >= static_cast<uint64_t>(INT_MAX) ? INT_MAX
+                                                             : static_cast<int>(cur);
+  return std::min(limit, fileport::kOwnEnd);
 }
 
 Sys duplicated(int from, int to, bool clofork = false) {
@@ -1428,7 +1432,10 @@ Sys do_fcntl(const uint64_t* a) {
       // Under a lower one of the guest's, a placeholder takes the number first: a duplicate of
       // the file made only to be closed again would drop the process's POSIX record locks on
       // it (Linux drops them at any close of the file). The placeholder is the lowest free
-      // number; only below `from` does it look further.
+      // number; only below `from` does it look further. All under g_open_lock, which fork
+      // takes (open_before_fork) and a guest's dup2 or close onto the number waits for
+      // (change_fd): neither sees the placeholder.
+      Hold hold(g_open_lock);
       if (fcntl(fd, F_GETFD) < 0) return host(-1);
       int hole = open("/dev/null", O_RDONLY | O_CLOEXEC);
       if (hole >= 0 && hole < from) {
@@ -2690,25 +2697,18 @@ void note_new_fds(int n, const uint64_t* a, const Sys& r) {
       note(r.v0);
       note(r.v1);
       return;
-    case B_socketpair: {
-      int32_t fds[2];
-      if (copy_in(fds, a[3], sizeof fds)) {
-        note(static_cast<uint32_t>(fds[0]));
-        note(static_cast<uint32_t>(fds[1]));
-      }
-      return;
-    }
-    default: return;
+    default: return;  // socketpair's are recorded where they are made (bsd_net)
   }
 }
 
 void each_open_fd(const std::function<void(int)>& f) {
   std::vector<int> fds;
   const int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir < 0) return;
+  bool listed = dir >= 0;
   alignas(dirent64) char buf[8192];
-  for (;;) {
+  for (; listed;) {
     const long len = syscall(SYS_getdents64, dir, buf, sizeof buf);
+    if (len < 0) listed = false;
     if (len <= 0) break;
     for (long pos = 0; pos < len;) {
       auto* e = reinterpret_cast<dirent64*>(buf + pos);
@@ -2718,7 +2718,15 @@ void each_open_fd(const std::function<void(int)>& f) {
       if (fd != dir) fds.push_back(fd);
     }
   }
-  close(dir);
+  if (dir >= 0) close(dir);
+  if (!listed) {
+    // No number free to list them by (a full table), or the list failed: every number below
+    // the host's limit, as many as there may be.
+    fds.clear();
+    const int end = std::min(host_open_files(), 1 << 20);
+    for (int fd = 0; fd < end; ++fd)
+      if (fcntl(fd, F_GETFD) >= 0) fds.push_back(fd);
+  }
   for (int fd : fds) f(fd);
 }
 
@@ -3870,6 +3878,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      // The guest's table ends at fileport::kOwnEnd however far the host's goes
+      // (guest_open_files).
+      if (r == RLIMIT_NOFILE && rl.rlim_cur > static_cast<rlim_t>(fileport::kOwnEnd))
+        rl.rlim_cur = fileport::kOwnEnd;
       if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = kDarwinInfinity;
       if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = kDarwinInfinity;
       return copy_out(a[1], &rl, sizeof rl) ? Sys::ok() : Sys::fail(d::EFAULT_);

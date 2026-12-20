@@ -5146,6 +5146,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
       *out = host(socketpair(domain, a[1], a[2], pair));
       if (!out->err) {
+        // The guest's, at any number (trap::note_new_fds): the numbers made here, not what the
+        // guest's memory holds once they are copied out.
+        fileport::disown(pair[0]);
+        fileport::disown(pair[1]);
         if (!copy_out(a[3], pair, sizeof pair)) {
           close(pair[0]);
           close(pair[1]);

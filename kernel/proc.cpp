@@ -2976,7 +2976,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     // threads go on, and make their descriptors (fileport::host_fd) before or after it.
     std::unique_lock<std::shared_mutex> hold(fileport::making());
     trap::each_open_fd([&](int fd) {
-      if (fd < fileport::kOwnEnd && !keep[fd] && !trap::kernel_fd(fd)) {
+      // A number past the guest's table (the host's, kOwnEnd and above) no action can name.
+      if ((fd >= fileport::kOwnEnd || !keep[fd]) && !trap::kernel_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Descriptors made while another thread forks: with every number below 2000 taken, threads
-// keep making close-on-exec descriptors past it (accept, a descriptor received with
+// keep making close-on-exec descriptors past it (a loopback accept, a descriptor received with
 // SCM_RIGHTS, a FIFO's open that waits, a PF_SYSTEM event socket, pipe2) while the main
 // thread forks and execs. Each made descriptor's file goes to a log, which the new image
 // checks its descriptors against: whatever the moment the fork copied one, it is the
@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <netinet/in.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -75,7 +76,7 @@ static int check(const char* log) {
   return 0;
 }
 
-static struct sockaddr_un g_addr;
+static struct sockaddr_in g_addr;  // a loopback listener: shell targets can refuse a path socket
 
 static void* acceptor(void* arg) {
   int ls = *(int*)arg;
@@ -92,7 +93,7 @@ static void* acceptor(void* arg) {
 static void* connector(void* arg) {
   (void)arg;
   while (!atomic_load(&g_stop)) {
-    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) continue;
     fcntl(s, F_SETFD, FD_CLOEXEC);
     made(s);
@@ -225,11 +226,14 @@ int main(int argc, char** argv) {
   g_log = log;
   close(open(log, O_CREAT | O_WRONLY | O_CLOEXEC, 0600));
   snprintf(g_fifo, sizeof g_fifo, "%s/fifo", dir);
-  if (mkfifo(g_fifo, 0600)) return 1;
-  g_addr.sun_family = AF_UNIX;
-  snprintf(g_addr.sun_path, sizeof g_addr.sun_path, "%s/sock", dir);
-  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&g_addr, sizeof g_addr) || listen(ls, 64)) return 1;
+  const int fifo = mkfifo(g_fifo, 0600) == 0;  // a target may refuse FIFOs: no FIFO threads then
+  g_addr.sin_family = AF_INET;
+  g_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int ls = socket(AF_INET, SOCK_STREAM, 0);
+  socklen_t alen = sizeof g_addr;
+  if (ls < 0 || bind(ls, (struct sockaddr*)&g_addr, sizeof g_addr) || listen(ls, 64) ||
+      getsockname(ls, (struct sockaddr*)&g_addr, &alen))
+    return 1;
   fcntl(ls, F_SETFD, FD_CLOEXEC);
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 1;
@@ -257,8 +261,10 @@ int main(int argc, char** argv) {
   pthread_create(&t[1], NULL, connector, NULL);
   pthread_create(&t[2], NULL, receiver, &pair[0]);
   pthread_create(&t[3], NULL, sender, &pair[1]);
-  pthread_create(&t[4], NULL, fifo_reader, NULL);
-  pthread_create(&t[5], NULL, fifo_writer, NULL);
+  if (fifo) {
+    pthread_create(&t[4], NULL, fifo_reader, NULL);
+    pthread_create(&t[5], NULL, fifo_writer, NULL);
+  }
   pthread_create(&t[6], NULL, events, NULL);
   pthread_create(&t[7], NULL, pipes, NULL);
 

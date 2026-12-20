@@ -48,11 +48,9 @@ inline bool kernel_owned(int fd) {
 }
 
 // Closes one of ikernel's own descriptors: its record first, as the number is free from the
-// start of the close.
-inline int close_own(int fd) {
-  disown(fd);
-  return ::close(fd);
-}
+// start of the close. Both under making(), shared: an exec's sweep, which takes it
+// exclusively, never finds the descriptor open and unrecorded between the two.
+inline int close_own(int fd);
 
 // Held shared while one of ikernel's threads makes a descriptor and moves it above the
 // guest's range, and exclusively by an exec's sweeps of that range (trap::close_on_exec, a
@@ -120,6 +118,12 @@ inline bool kept_low(int fd) {
   }
   struct stat st;
   return was.set && !fstat(fd, &st) && st.st_dev == was.dev && st.st_ino == was.ino;
+}
+
+inline int close_own(int fd) {
+  std::shared_lock<std::shared_mutex> hold(making());
+  disown(fd);
+  return ::close(fd);
 }
 
 // Held by one of ikernel's threads from making its descriptors until they are above the

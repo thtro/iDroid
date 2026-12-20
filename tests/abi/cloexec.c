@@ -146,9 +146,8 @@ int main(int argc, char** argv) {
   posix_spawn_file_actions_destroy(&fa);
   posix_spawnattr_destroy(&attr);
 
-  // No descriptor past the table: a dup2 there is EBADF, an F_DUPFD from there EINVAL. Under
-  // a limit of 1024 on XNU; ikernel's table ends below its own descriptors, at 2000, where a
-  // close-on-exec one would be missed by the exec.
+  // No descriptor past the table: a dup2 there is EBADF, an F_DUPFD from there EINVAL. The
+  // table ends at the limit, here 1024.
   struct rlimit nofile = {1024, 0};
   struct rlimit was;
   getrlimit(RLIMIT_NOFILE, &was);
