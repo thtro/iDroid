@@ -142,6 +142,14 @@ static bool cache_links(const char* base_guest, bool nested_records) {
   // links the hash to each record): linkat takes the alias for the body it stands for.
   char alias[path::kMax];
   if (ok) ok = path::blob_alias(hash.c_str(), alias) && !strcmp(alias, body);
+  // A guest's own link to the hash leads to the body too, but is no alias: it stays a link.
+  std::string guest_link = blobs + "/guest-link";
+  if (ok && symlink("hash", guest_link.c_str())) ok = false;
+  if (ok && path::blob_alias(guest_link.c_str(), alias)) {
+    fprintf(stderr, "FAIL a guest link to the hash alias taken for one\n");
+    ok = false;
+  }
+  unlink(guest_link.c_str());
   if (ok) ok = path::link_fallback(alias, other.c_str(), EPERM) == 0 && check(source.c_str(), 3);
   if (ok) ok = check((std::string(base_guest) + (nested_records ? "/Records/part/Resource/other-blob" : "/Records/other-blob")).c_str(), 3);
   if (ok) ok = check(rec_guest.c_str(), 3);
