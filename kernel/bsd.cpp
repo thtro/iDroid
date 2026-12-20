@@ -1383,18 +1383,21 @@ Sys do_fcntl(const uint64_t* a) {
     case 67: {
       const int limit = guest_open_files();
       const int from = static_cast<int>(arg);
-      if (from >= limit) return Sys::fail(d::EINVAL_);
+      if (from < 0 || from >= limit) return Sys::fail(d::EINVAL_);
       return duplicated(fd, fileport::guest_dup([&] {
         // Under the host's own limit the host numbers nothing past the guest's.
         if (limit >= host_open_files()) return fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from);
         // Under a lower one of the guest's, a placeholder finds the number first: a duplicate
         // of the file made only to be closed again would drop the process's POSIX record
         // locks on it (Linux drops them at any close of the file).
+        // The placeholder is the lowest free number; only below `from` does it look further.
         if (fcntl(fd, F_GETFD) < 0) return -1;
-        const int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (null < 0) return -1;
-        const int hole = fcntl(null, F_DUPFD_CLOEXEC, from);
-        close(null);
+        int hole = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (hole >= 0 && hole < from) {
+          const int above = fcntl(hole, F_DUPFD_CLOEXEC, from);
+          close(hole);
+          hole = above;
+        }
         if (hole < 0) return -1;
         if (hole >= limit) {
           close(hole);
@@ -2581,12 +2584,17 @@ void reset_fd_slots_after_fork() {
 // A guest's number at fileport::kPrivate or above stops being the guest's with its close,
 // under fileport::making() as it became one (fileport::guest_dup): a fork copies both or
 // neither. The exec's sweeps hold making() already (close_swept_slot).
+//
+// The record goes before the descriptor: Linux frees the number at the start of a close that
+// can go on (SO_LINGER), and a descriptor that takes it meanwhile is recorded as the guest's
+// by its own maker, which a later clear would undo.
 int close_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
   Hold guard(fd_slot(fd));
-  const int r = change_fd(fd, [&] { return close(fd); });
-  if (r == 0 || errno == EBADF) fileport::set_guest_high(fd, false);
-  return r;
+  return change_fd(fd, [&] {
+    fileport::set_guest_high(fd, false);
+    return close(fd);
+  });
 }
 
 int close_guest_slot(int fd) {
@@ -2610,9 +2618,24 @@ int replace_guest_slot(int from, int to, int flags) {
   });
 }
 
+// The guest's calls that make descriptors and never wait: the dispatcher makes them under
+// fileport::making(), as fileport::guest_dup does, and records what they made before a fork
+// can copy it.
+bool makes_fds_at_once(int n) {
+  switch (n) {
+    case B_socket: case B_socketpair: case B_pipe: case B_pipe2: case B_kqueue: case B_guarded_kqueue_np:
+    case B_shm_open: case B_sem_open: case B_fileport_makefd: case B_peeloff:
+      return true;
+    default: return false;
+  }
+}
+
 // A descriptor the host numbered at fileport::kPrivate or above for one of the guest's own
-// opens (every number below taken) is the guest's too. Recorded once the call returns: a
-// fork in between leaves the child a copy it does not know of, which its exec keeps.
+// calls (every number below taken) is the guest's too. The calls that can wait (an open of a
+// FIFO or of a locked file, accept) are recorded once they return, not under making(): a fork
+// waiting on them would stop every thread that makes a descriptor, which could be the one
+// they wait for. A fork in that moment leaves the child a copy it does not know of, which its
+// exec keeps.
 void note_new_fds(int n, const uint64_t* a, const Sys& r) {
   if (r.err) return;
   auto note = [](uint64_t fd) {
@@ -2627,7 +2650,7 @@ void note_new_fds(int n, const uint64_t* a, const Sys& r) {
     case B_fileport_makefd: case B_peeloff:
       note(r.v0);
       return;
-    case B_pipe:
+    case B_pipe: case B_pipe2:
       note(r.v0);
       note(r.v1);
       return;
@@ -3395,8 +3418,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           uint64_t out_fd_ptr = 0;
           memcpy(&out_fd_ptr, gp<uint8_t>(a[2]) + 16, 8);
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
-          int pfd[2];
-          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          int pfd[2], made;
+          {
+            // The reader is the guest's: made and recorded as one (fileport::guest_dup).
+            std::shared_lock<std::shared_mutex> hold(fileport::making());
+            made = pipe2(pfd, O_CLOEXEC);
+            if (made == 0) fileport::set_guest_high(pfd[0], true);
+          }
+          if (made != 0) return Sys::fail(d::err(errno));
           // Keep the write end open so the fsevents reader thread blocks idle instead of
           // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer where
           // it cannot move), so neither an exec's sweep nor the guest closes it.

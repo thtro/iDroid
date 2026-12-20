@@ -163,6 +163,20 @@ int main(int argc, char** argv) {
   errno = 0;
   r = fcntl(byfcntl, F_DUPFD, 2500);
   REC("F_DUPFD from 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
+  // Under a limit, an F_DUPFD from 0 still gives the lowest free number, even when that is the
+  // last one the limit leaves.
+  int lowest = dup(plain);
+  close(lowest);
+  struct rlimit last = {(rlim_t)lowest + 1, was.rlim_max};
+  REC("setrlimit just past the lowest free", "%d", setrlimit(RLIMIT_NOFILE, &last));
+  r = fcntl(plain, F_DUPFD, 0);
+  REC("F_DUPFD from 0, the last number", "%d", r == lowest);
+  if (r >= 0) close(r);
+  struct rlimit roomy = {(rlim_t)lowest + 8, was.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &roomy);
+  r = fcntl(plain, F_DUPFD, 0);
+  REC("F_DUPFD from 0, the lowest free", "%d", r == lowest);
+  if (r >= 0) close(r);
   setrlimit(RLIMIT_NOFILE, &was);
 
   // Under a limit past 2500 the numbers up there are the guest's too (ikernel keeps its own
@@ -212,6 +226,14 @@ int main(int argc, char** argv) {
   REC("FIOCLEX it", "%d", ioctl(past, FIOCLEX));
   int pastv[] = {past};
   fork_exec("open past 1999", pastv, 1);
+  // So is a pipe2 pair numbered there: a dup2 replaces one end, and the exec closes both.
+  int pair2[2] = {-1, -1};
+  REC("pipe2 past 1999", "%d", pipe2(pair2, O_CLOEXEC) == 0 && pair2[0] > 1999 && pair2[1] > 1999);
+  REC("dup2 onto its write end", "%d", pair2[1] > 1999 && dup2(plain, pair2[1]) == pair2[1]);
+  REC("FIOCLEX that end", "%d", ioctl(pair2[1], FIOCLEX));
+  fork_exec("pipe2 past 1999", pair2, 2);
+  close(pair2[0]);
+  close(pair2[1]);
   for (int i = 0; i < nopened; ++i) close(opened[i]);
 
   // A record lock on a file outlives a failed F_DUPFD of its descriptor: no duplicate of the

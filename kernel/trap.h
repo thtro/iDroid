@@ -97,6 +97,9 @@ int replace_guest_slot(int from, int to, int flags);
 // After a guest call: records a descriptor it created at fileport::kPrivate or above as the
 // guest's (fileport::guest_high).
 void note_new_fds(int n, const uint64_t* a, const Sys& r);
+// The guest's calls that make descriptors without waiting, which the dispatcher makes under
+// fileport::making().
+bool makes_fds_at_once(int n);
 // ikernel's own descriptors in the guest's range (below fileport::kPrivate), which neither an
 // exec nor a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT closes: the log, kevent's epoll and edge
 // duplicates, the kernel control and Wi-Fi event peers, the route watch, pending opens.

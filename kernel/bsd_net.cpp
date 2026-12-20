@@ -35,6 +35,7 @@
 #include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -2153,6 +2154,9 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(dst + at + 8, &type, 4);
       memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
       for (size_t i = 0; i < fit; ++i) {
+        // A number past ikernel's first is the guest's (recorded as it is received: see
+        // trap::note_new_fds for a fork meanwhile).
+        fileport::set_guest_high(fds[i], true);
         set_inert_ctl(fds[i], false);
         set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
