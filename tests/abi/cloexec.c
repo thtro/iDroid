@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,7 +183,14 @@ int main(int argc, char** argv) {
   close(p[1]);
   char c;
   REC("spawn waiter", "%d", err);
-  REC("read after exec", "%zd", read(p[0], &c, 1));
+  // Bounded: a write end the exec kept would leave the read waiting for good.
+  struct pollfd ready = {p[0], POLLIN, 0};
+  if (poll(&ready, 1, 20000) == 1) {
+    REC("read after exec", "%zd", read(p[0], &c, 1));
+  } else {
+    REC("read after exec", "timed out");
+    if (!err) kill(pid, SIGKILL);
+  }
   close(in[1]);
   int st = 0;
   REC("waiter ended", "%d", !err && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1);

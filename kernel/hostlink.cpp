@@ -69,7 +69,33 @@ bool peer_is_self(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid();
 }
 
-int listen_unix(const char* path, const char* name, int backlog = 1);
+int listen_unix(const char* path, const char* name, int backlog = 1, bool link = false);
+
+// The descriptors the link threads hold that no other fork hook closes: the panel's and the
+// speaker's listeners and clients, the speaker's and the volume's record sockets and the
+// volume's client, and every listener's lock file and probes while it starts. A forked child
+// has none of those threads, so its copies are closed there (links_after_fork): one left open
+// keeps a socket (a listener nobody accepts on, a link the app waits on) or a lock after
+// this process has gone.
+std::mutex g_link_fds_lock;
+std::vector<int> g_link_fds;
+
+// A link thread's descriptor, made (fileport::host_fd) and kept here at once, under the lock
+// fork takes: a child never has one that is not here. `make` must not block.
+template <class Make>
+int link_make(Make&& make) {
+  std::lock_guard<std::mutex> hold(g_link_fds_lock);
+  const int fd = fileport::host_fd(make);
+  if (fd >= 0) g_link_fds.push_back(fd);
+  return fd;
+}
+
+void close_link_fd(int fd) {
+  if (fd < 0) return;
+  std::lock_guard<std::mutex> hold(g_link_fds_lock);
+  std::erase(g_link_fds, fd);
+  close(fd);
+}
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
@@ -494,7 +520,7 @@ void* serve_client(void* arg) {
   if (err != 0) {
     // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
     logf("ikernel: panel link: cannot start input reader: errno %d", err);
-    close(fd);
+    close_link_fd(fd);
     return nullptr;
   }
   std::vector<uint8_t> out;
@@ -669,7 +695,7 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
-  close(fd);
+  close_link_fd(fd);
   return nullptr;
 }
 
@@ -687,13 +713,14 @@ in_addr_t panel_bind_addr(const char** label) {
 }
 
 // The TCP listener on --panel-port (or, + 1, the speaker's), or -1.
-int listen_tcp(int port, int backlog, const char* name, bool retry = false) {
+int listen_tcp(int port, int backlog, const char* name, bool retry = false, bool link = false) {
   const char* bind_label = "127.0.0.1";
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
   sa.sin_port = htons(static_cast<uint16_t>(port));
   sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
-  int ls = fileport::above_guest(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  auto make = [] { return socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); };
+  int ls = link ? link_make(make) : fileport::host_fd(make);
   int one = 1;
   if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, backlog) != 0) {
@@ -701,7 +728,8 @@ int listen_tcp(int port, int backlog, const char* name, bool retry = false) {
     const int error = errno;
     if (!retry || error != EADDRINUSE)
       logf("ikernel: %s link: cannot listen on %s:%d: errno %d", name, bind_label, port, error);
-    if (ls >= 0) close(ls);
+    if (link) close_link_fd(ls);
+    else if (ls >= 0) close(ls);
     errno = error;
     return -1;
   }
@@ -712,11 +740,11 @@ int listen_tcp(int port, int backlog, const char* name, bool retry = false) {
 // A connection to one of a link's listeners: a TCP client's has no delay, and a Unix
 // socket's must be the app's (peer_is_self). -1: none, or not one to serve.
 int accept_link(int ls, bool unix_socket) {
-  int fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
+  const int fd = link_make([&] { return accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); });
   if (fd < 0) return -1;
   if (unix_socket) {
     if (!peer_is_self(fd)) {
-      close(fd);
+      close_link_fd(fd);
       errno = EPERM;
       return -1;
     }
@@ -728,9 +756,9 @@ int accept_link(int ls, bool unix_socket) {
 }
 
 void* listen_main(void*) {
-  const int ls_unix = g_panel_socket ? listen_unix(g_panel_socket, "panel", 4) : -1;
+  const int ls_unix = g_panel_socket ? listen_unix(g_panel_socket, "panel", 4, true) : -1;
   if (ls_unix >= 0) logf("ikernel: panel link on %s", g_panel_socket);
-  const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel") : -1;
+  const int ls_tcp = g_port > 0 ? listen_tcp(g_port, 4, "panel", false, true) : -1;
   if (ls_unix < 0 && ls_tcp < 0) return nullptr;
   if (g_shared_sensors) {
     pthread_t watcher;
@@ -761,14 +789,14 @@ void* listen_main(void*) {
                                          reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
       if (err != 0) {
         logf("ikernel: panel link: cannot start client thread: errno %d", err);
-        close(fd);
+        close_link_fd(fd);
         continue;
       }
       pthread_detach(thread);
     }
   }
-  if (ls_unix >= 0) close(ls_unix);
-  if (ls_tcp >= 0) close(ls_tcp);
+  close_link_fd(ls_unix);
+  close_link_fd(ls_tcp);
   return nullptr;
 }
 
@@ -805,7 +833,7 @@ void* battery_main(void*) {
       // The listener is nonblocking so fork only waits for the descriptor
       // to be recorded, never for a client to connect.
       std::lock_guard<std::mutex> hold(g_battery_fds_lock);
-      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
+      fd = fileport::host_fd([&] { return accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); });
       if (fd < 0) {
         if (errno == EINTR || errno == EAGAIN) continue;
         break;
@@ -1041,7 +1069,7 @@ void* wifi_main(void*) {
     int fd;
     {
       std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
-      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
+      fd = fileport::host_fd([&] { return accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); });
       if (fd < 0) {
         if (errno == EINTR || errno == EAGAIN) continue;
         break;
@@ -1135,7 +1163,7 @@ void* torch_main(void*) {
 
 // Binds and listens on a Unix stream socket in the app's private directory, cleaning up
 // any stale socket left by a dead ikernel under an advisory lock.
-int listen_unix(const char* path, const char* name, int backlog) {
+int listen_unix(const char* path, const char* name, int backlog, bool link) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   if (strlen(path) >= sizeof addr.sun_path) {
@@ -1152,11 +1180,11 @@ int listen_unix(const char* path, const char* name, int backlog) {
     if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
     // Nonblocking: a listener whose backlog is full answers EAGAIN, and is not stale.
     for (int tries = 0; tries < 20; ++tries) {
-      int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      int probe = link_make([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); });
       if (probe < 0) return false;
       const int r = connect(probe, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
       const int err = errno;
-      close(probe);
+      close_link_fd(probe);
       if (r != 0 && err != EAGAIN && err != EINPROGRESS) return err == ECONNREFUSED;
       usleep(50000);
     }
@@ -1168,28 +1196,31 @@ int listen_unix(const char* path, const char* name, int backlog) {
     return lstat(path, &now) == 0 && now.st_dev == st.st_dev && now.st_ino == st.st_ino;
   };
   // Two ikernels starting on the same path take turns from the stale check to listen(), so
-  // neither removes the socket the other has just made. The lock file stays beside it.
+  // neither removes the socket the other has just made. The lock file stays beside it, and its
+  // descriptor above the guest's, as it is held through the stale check's second of retries.
   char lock_path[sizeof addr.sun_path + 8];
   int llen = snprintf(lock_path, sizeof lock_path, "%s.lock", path);
   if (llen < 0 || static_cast<size_t>(llen) >= sizeof lock_path) {
     logf("ikernel: %s link: lock path is too long", name);
     return -1;
   }
-  const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  const int lock = link_make([&] { return open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
   if (lock < 0 || flock(lock, LOCK_EX) != 0) {
     logf("ikernel: %s link: cannot lock %s: errno %d", name, lock_path, errno);
-    if (lock >= 0) close(lock);
+    close_link_fd(lock);
     return -1;
   }
-  int fd = fileport::above_guest(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  auto make = [] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); };
+  int fd = link ? link_make(make) : fileport::host_fd(make);
   bool ok = fd >= 0 && bound(fd);
   if (fd >= 0 && !ok && errno == EADDRINUSE && stale() && still_there() && unlink(path) == 0) ok = bound(fd);
   ok = ok && listen(fd, backlog) == 0;
   const int listen_errno = errno;
-  close(lock);  // closing it unlocks
+  close_link_fd(lock);  // closing it unlocks
   if (!ok) {
     logf("ikernel: %s link: cannot listen on %s: errno %d", name, path, listen_errno);
-    if (fd >= 0) close(fd);
+    if (link) close_link_fd(fd);
+    else if (fd >= 0) close(fd);
     return -1;
   }
   return fd;
@@ -1205,13 +1236,13 @@ void* audio_main(void* arg) {
   pthread_setname_np(pthread_self(), "audio-link");
   setpriority(PRIO_PROCESS, 0, -8);
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
+  const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio", 1, true) : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
   // A previous speaker may still own the optional TCP port when its replacement opens.
   int ls_tcp = -1;
   uint64_t retry_at = 0;
   auto start_tcp = [&] {
-    ls_tcp = listen_tcp(g_port + 1, 1, "audio", retry_at != 0);
+    ls_tcp = listen_tcp(g_port + 1, 1, "audio", retry_at != 0, true);
     retry_at = ls_tcp < 0 && errno == EADDRINUSE ? now_ms() + 500 : 0;
   };
   if (g_port > 0) start_tcp();
@@ -1221,7 +1252,7 @@ void* audio_main(void* arg) {
   std::vector<uint8_t> out;     // what the client's socket has not taken yet
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
-    if (client >= 0) close(client);
+    close_link_fd(client);
     client = -1;
     out.clear();
   };
@@ -1301,9 +1332,9 @@ void* audio_main(void* arg) {
     }
   }
   drop_client();
-  if (ls_unix >= 0) close(ls_unix);
-  if (ls_tcp >= 0) close(ls_tcp);
-  close(in);
+  close_link_fd(ls_unix);
+  close_link_fd(ls_tcp);
+  close_link_fd(in);
   return nullptr;
 }
 
@@ -1312,9 +1343,15 @@ void* audio_main(void* arg) {
 int audio_open(bool cloexec) {
   g_audio_owner = getpid();  // the speaker's server: it, and no other, reports the volume
   // Records, so that a write is taken whole or not at all.
-  int pair[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-  pair[0] = fileport::above_guest(pair[0]);  // the link's end; pair[1] is the guest's
+  int pair[2] = {-1, -1};
+  // The link's end, made and kept as one (link_make); pair[1] is the guest's.
+  pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
+  if (pair[0] < 0) {
+    const int err = errno;
+    if (pair[1] >= 0) close(pair[1]);
+    errno = err;
+    return -1;
+  }
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
   pthread_t t;
@@ -1324,12 +1361,22 @@ int audio_open(bool cloexec) {
   int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
   pthread_attr_destroy(&attr);
   if (e != 0) {
-    close(pair[0]);
+    close_link_fd(pair[0]);
     close(pair[1]);
     errno = e;
     return -1;
   }
   return pair[1];
+}
+
+void links_before_fork() { g_link_fds_lock.lock(); }
+
+void links_after_fork(bool child) {
+  if (child) {
+    for (int fd : g_link_fds) close(fd);
+    g_link_fds.clear();
+  }
+  g_link_fds_lock.unlock();
 }
 
 // ---- the speaker's volume ----
@@ -1355,10 +1402,13 @@ void* volume_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
   if (g_volume_socket && strlen(g_volume_socket) < sizeof(sockaddr_un{}.sun_path)) {
-    ls = fileport::above_guest(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    if (ls >= 0) {
+    // Nonblocking: its accept makes the client's descriptor under fileport::making(), which
+    // an exec waits for.
+    {
+      // Made and recorded as one, under the lock fork takes (volume_after_fork closes it).
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
-      g_volume_listener = ls;
+      ls = fileport::host_fd([&] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); });
+      if (ls >= 0) g_volume_listener = ls;
     }
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
@@ -1369,15 +1419,15 @@ void* volume_main(void* arg) {
       if (errno != EADDRINUSE) return false;
       // One process at a time: the check and the unlink would race otherwise.
       std::string lock_path = std::string(g_volume_socket) + ".lock";
-      int lf = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      int lf = link_make([&] { return open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
       if (lf >= 0) flock(lf, LOCK_EX);
       bool taken = bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
       if (!taken && errno == EADDRINUSE) {
         struct stat st{};
         if (lstat(g_volume_socket, &st) == 0 && S_ISSOCK(st.st_mode)) {
-          int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          int probe = link_make([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
           bool alive = probe >= 0 && connect(probe, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
-          if (probe >= 0) close(probe);
+          close_link_fd(probe);
           if (!alive) {  // a leftover, not a listener that serves the app
             unlink(g_volume_socket);
             taken = bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
@@ -1385,10 +1435,8 @@ void* volume_main(void* arg) {
         }
       }
       if (taken) taken = listen(ls, 1) == 0;  // under the lock: another process waits for it
-      if (lf >= 0) {
-        flock(lf, LOCK_UN);
-        close(lf);
-      }
+      if (lf >= 0) flock(lf, LOCK_UN);
+      close_link_fd(lf);
       return taken;
     };
     if (ls < 0 || !bind_here()) {
@@ -1425,15 +1473,15 @@ void* volume_main(void* arg) {
       break;
     }
     if (ls >= 0 && (fds[1].revents & POLLIN)) {
-      int fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
+      int fd = link_make([&] { return accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); });
       if (fd >= 0) {
         ucred peer{};
         socklen_t len = sizeof peer;
         // The app's user and no other: the socket is in the app's own directory.
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != getuid()) {
-          close(fd);
+          close_link_fd(fd);
         } else {
-          if (client >= 0) close(client);
+          close_link_fd(client);
           client = fd;
           have_pending = false;  // what the last client could not take is not this one's
           have_in = 0;
@@ -1469,7 +1517,7 @@ void* volume_main(void* arg) {
               memcpy(pending, record, sizeof pending);  // sent when the socket takes it
               have_pending = true;
             } else {
-              close(client);
+              close_link_fd(client);
               client = -1;
             }
           } else {
@@ -1496,7 +1544,7 @@ void* volume_main(void* arg) {
           have_in = 0;
         }
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-        close(client);
+        close_link_fd(client);
         client = -1;
         have_in = 0;
       }
@@ -1505,17 +1553,17 @@ void* volume_main(void* arg) {
       if (send(client, pending, sizeof pending, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) have_pending = false;
     }
     if (client >= 0 && client == polled_client && (fds[2].revents & (POLLHUP | POLLERR))) {
-      close(client);  // the client the poll looked at, not one taken since
+      close_link_fd(client);  // the client the poll looked at, not one taken since
       client = -1;
     }
   }
-  if (client >= 0) close(client);
+  close_link_fd(client);
   {
     std::lock_guard<std::mutex> hold(g_volume_fds_lock);
     if (g_volume_listener == ls) g_volume_listener = -1;
     if (ls >= 0) close(ls);
   }
-  close(in);
+  close_link_fd(in);
   return nullptr;
 }
 
@@ -1534,13 +1582,17 @@ int volume_open(bool cloexec) {
     }
     g_volume_opening = true;
   }
-  int pair[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) {
+  int pair[2] = {-1, -1};
+  // The link's end, made and kept as one (link_make); pair[1] is the guest's.
+  pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
+  if (pair[0] < 0) {
+    const int err = errno;
+    if (pair[1] >= 0) close(pair[1]);
     std::lock_guard<std::mutex> hold(g_volume_fds_lock);
     g_volume_opening = false;
+    errno = err;
     return -1;
   }
-  pair[0] = fileport::above_guest(pair[0]);  // the link's end; pair[1] is the guest's
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
   pthread_t t;
@@ -1550,7 +1602,7 @@ int volume_open(bool cloexec) {
   int e = create_host_thread(&t, &attr, volume_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
   pthread_attr_destroy(&attr);
   if (e != 0) {
-    close(pair[0]);
+    close_link_fd(pair[0]);
     close(pair[1]);
     {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
@@ -1617,7 +1669,7 @@ void battery_after_fork(bool child) {
 }
 
 void serve_wifi_client(int fd) {
-  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  int wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
   std::atomic<bool> local_stop{false};
   uint32_t cursor = wifi::latest_command_seq();
   uint32_t start_gen = wifi::cmd_generation()
@@ -1640,7 +1692,7 @@ void serve_wifi_client(int fd) {
 bool serve_wifi(const char* path) {
   int fd = listen_unix(path, "wifi");
   if (fd < 0) return false;
-  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  int wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
   if (wake < 0) {
     logf("ikernel: wifi link: cannot create eventfd: errno %d", errno);
     close(fd);
@@ -1704,7 +1756,7 @@ void wifi_after_fork(bool child) {
 bool serve_torch(const char* path) {
   int fd = listen_unix(path, "torch");
   if (fd < 0) return false;
-  int wake = fileport::above_guest(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  int wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
   if (wake < 0) {
     logf("ikernel: torch link: cannot create eventfd: errno %d", errno);
     close(fd);
@@ -1768,7 +1820,7 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   clear_owner_watch();
   if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    int pfd = fileport::above_guest(pidfd::open(owner_pid));
+    int pfd = fileport::host_fd([&] { return pidfd::open(owner_pid); });
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
@@ -1837,7 +1889,7 @@ bool TorchSession::handle_poll(short ls_revents, short wake_revents, short clien
     int fd = -1;
     {
       std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-      fd = fileport::above_guest(accept4(ls, nullptr, nullptr, SOCK_CLOEXEC));
+      fd = fileport::host_fd([&] { return accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); });
       if (fd < 0) {
         if (errno != EINTR && errno != EAGAIN) return false;
       } else {

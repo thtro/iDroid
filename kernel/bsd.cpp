@@ -2691,13 +2691,15 @@ void close_exec_pipes() {
 bool kernel_fd(int fd) {
   return fd == kLogFd || fileport::is_endpoint(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
          gpu::is_host_pidfd(fd) || is_open_receiver(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
-         wifi::is_internal_fd(fd);
+         wifi::is_internal_fd(fd) || fsevents::is_writer(fd);
 }
 
 // XNU's exec (fdt_exec) closes every descriptor marked close-on-exec. The image is replaced
 // inside this host process, so the host's own exec never does: close the guest's here, as
-// its close() would. ikernel's own are host close-on-exec too and stay.
+// its close() would. ikernel's own are host close-on-exec too and stay. Its threads make
+// theirs (fileport::host_fd) before the sweep or after it, never during.
 void close_on_exec() {
+  std::unique_lock<std::shared_mutex> hold(fileport::making());
   for (int fd = 0; fd < fileport::kPrivate; ++fd) {
     const int flags = fcntl(fd, F_GETFD);
     if (flags < 0 || !(flags & FD_CLOEXEC) || kernel_fd(fd)) continue;
@@ -3496,10 +3498,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             close(pfd[1]);
             return Sys::fail(d::EFAULT_);
           }
-          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
-          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
+          // Keep the write end open so the fsevents reader thread blocks idle instead of
+          // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer where
+          // it cannot move), so neither an exec's sweep nor the guest closes it.
+          fsevents::keep_writer(fileport::above_guest(pfd[1]));
           fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
           return Sys::ok();
         }

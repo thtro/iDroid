@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 #include "ipc.h"
@@ -328,6 +329,9 @@ void before_fork() {
 }
 
 void after_fork(bool child) {
+  // The child's threads that held making() are the parent's: it starts with a new one (its
+  // copy may even have the inner mutex held by a thread that was waiting for it).
+  if (child) new (&making()) std::shared_mutex();
   if (server >= 0) {
     if (child) {
       close(server);

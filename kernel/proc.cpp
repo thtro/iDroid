@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <bitset>
 #include <vector>
 
 #include "commpage.h"
@@ -88,6 +89,7 @@ pid_t fork_guest() {
   mig::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
+  hostlink::links_before_fork();
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
@@ -135,6 +137,7 @@ pid_t fork_guest() {
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
+  hostlink::links_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   mig::after_fork(child == 0);
@@ -2883,7 +2886,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     set_cwd(path::process_cwd());
   }
   // File actions (copied and validated in the parent before fork/exec).
-  bool keep[1025] = {};
+  // The numbers the actions name, through the guest's whole range (below fileport::kPrivate).
+  std::bitset<fileport::kPrivate> keep;
   const size_t fa_count = fa_actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
     const uint8_t* act = fa_actions.data() + i * 1040;
@@ -2896,8 +2900,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      if (nfd >= 0 && nfd < fileport::kPrivate) keep[nfd] = true;
+    } else if (fd >= 0 && fd < fileport::kPrivate && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {
@@ -2966,7 +2970,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed (not ikernel's)
-    for (int fd = 0; fd < 1024; ++fd)
+    // As the exec's own sweep (trap::close_on_exec): with SETEXEC this process's host-link
+    // threads go on, and make their descriptors (fileport::host_fd) before or after it.
+    std::unique_lock<std::shared_mutex> hold(fileport::making());
+    for (int fd = 0; fd < fileport::kPrivate; ++fd)
       if (!keep[fd] && fcntl(fd, F_GETFD) >= 0 && !trap::kernel_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);

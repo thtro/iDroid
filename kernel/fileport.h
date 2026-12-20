@@ -6,7 +6,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
+#include <mutex>
+#include <shared_mutex>
 
 namespace idroid::fileport {
 
@@ -26,6 +29,34 @@ inline int above_guest(int fd) {
   ::close(fd);
   return high;
 }
+
+// Held shared while one of ikernel's threads makes a descriptor and moves it above the
+// guest's range, and exclusively by an exec's sweeps of that range (trap::close_on_exec, a
+// spawn's POSIX_SPAWN_CLOEXEC_DEFAULT): a sweep never finds one of ikernel's on its way up,
+// and never closes a number such a thread still means to close itself. A forked child
+// starts with a new one (after_fork): the threads that held it are the parent's.
+inline std::shared_mutex& making() {
+  static std::shared_mutex m;
+  return m;
+}
+
+// A descriptor for one of ikernel's own threads (a host link's listener, client, wake-up or
+// lock file, a device's worker end): `make` creates it and it comes back above the guest's
+// range. -1 with errno set where `make` fails, or where no number is free up there (EMFILE):
+// a thread whose descriptor stayed in the guest's range would close or poll whatever file
+// the guest has under that number once an exec swept it. `make` must not wait.
+template <class Make>
+int host_fd(Make&& make) {
+  std::shared_lock<std::shared_mutex> hold(making());
+  const int fd = make();
+  if (fd < 0 || fd >= kPrivate) return fd;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
+  const int error = errno;
+  ::close(fd);
+  if (high < 0) errno = error == EINVAL ? EMFILE : error;
+  return high;
+}
+
 bool is_endpoint(int fd);
 bool is_internal_fd(int fd);
 
