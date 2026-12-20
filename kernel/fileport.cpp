@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 #include "ipc.h"
@@ -329,7 +330,11 @@ void before_fork() {
 }
 
 void after_fork(bool child) {
-  making().unlock();
+  // The child gets a new lock rather than unlocking its copy: a thread that was waiting for
+  // it shared may have held its inner mutex at the moment of the fork, and nothing in the
+  // child would release that.
+  if (child) new (&making()) std::shared_mutex();
+  else making().unlock();
   if (server >= 0) {
     if (child) {
       close(server);

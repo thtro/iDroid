@@ -152,6 +152,19 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 static int pending_receiver = -1;
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
+// bsd.cpp's: no other process here makes a listener nonblocking for a moment.
+int status_flags(int fd) { return fcntl(fd, F_GETFL); }
+int accept_now(int ls, sockaddr* addr, socklen_t* len) {
+  const int flags = fcntl(ls, F_GETFL);
+  if (flags < 0) return -1;
+  if (flags & O_NONBLOCK) return accept(ls, addr, len);
+  fcntl(ls, F_SETFL, flags | O_NONBLOCK);
+  const int r = accept(ls, addr, len);
+  const int error = errno;
+  fcntl(ls, F_SETFL, flags);
+  errno = error;
+  return r;
+}
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);

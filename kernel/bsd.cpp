@@ -520,6 +520,42 @@ int reopen_last_slot(int path, int flags) {
   return result;
 }
 
+int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created, int keep);
+
+// The guest's opens, made and recorded together (fileport::guest_fd). An open that cannot
+// wait is made under fileport::making(). One that can (a FIFO's, without O_NONBLOCK, until
+// its other end opens) waits in locked_open's helper, which has a file table of its own,
+// and is installed and recorded only once it is there (op 0: no flock).
+// A descriptor just made for the guest that it is not to have after all: its record goes
+// first (close_slot).
+void close_new_fd(int fd) {
+  fileport::set_guest_high(fd, false);
+  close(fd);
+}
+
+int open_now(const char* name, int flags, mode_t mode = 0) {
+  return fileport::guest_fd([&] { return open(name, flags, mode); });
+}
+
+int open_waiting(const char* name, int flags, mode_t mode, int keep = -1) {
+  // As do_open's locked opens: an exec does not begin while one waits (begin_open_exec).
+  // Once one has (a SETEXEC spawn's own open actions), the open is the host's as before.
+  LockedOpen reservation(true);
+  if (!reservation.active) return open(name, flags, mode);
+  bool created = false;
+  return locked_open(self_thread(), name, flags, mode, 0, created, keep);
+}
+
+bool fifo_waits(bool fifo, int flags) {
+  return fifo && (flags & O_ACCMODE) != O_RDWR && !(flags & (O_NONBLOCK | O_PATH));
+}
+
+bool may_wait(const char* name, int flags) {
+  if ((flags & O_ACCMODE) == O_RDWR || (flags & (O_NONBLOCK | O_PATH | O_DIRECTORY))) return false;
+  struct stat st;
+  return stat(name, &st) == 0 && fifo_waits(S_ISFIFO(st.st_mode), flags);
+}
+
 // For an ordinary destructive open, pin the inode before checking the
 // virtual mode. Closing O_PATH cannot release POSIX record locks. Keep
 // the private slot protected, but do not hold the guard over a FIFO open.
@@ -536,19 +572,11 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
       // so it must not go through the O_PATH pin + /proc/self/fd reopen.
       !strcmp(name, "/dev/ptmx") || !strncmp(name, "/dev/pts/", 9) ||
       !strncmp(name, "/dev/ttys", 9)) {
-    bool may_block_fifo = false;
-    if (__builtin_expect(threads::t_constrained_worker, 0) &&
-        !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) &&
-        strcmp(name, "/dev/null") && strcmp(name, "/dev/zero") &&
-        strcmp(name, "/dev/random") && strcmp(name, "/dev/urandom") &&
-        strcmp(name, "/dev/full")) {
-      struct stat st;
-      may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
-    }
-    threads::BlockingGuard bg(may_block_fifo);
-    return open(name, flags, mode);
+    if (may_wait(name, flags)) return open_waiting(name, flags, mode);
+    return open_now(name, flags, mode);
   }
   int pinned;
+  bool fifo = false;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
   {
     Hold hold(g_open_lock);
@@ -597,6 +625,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
         errno = error;
         return fd;
       }
+      fifo = S_ISFIFO(st.st_mode);
       pinned = fcntl(path, F_DUPFD_CLOEXEC, fileport::kPrivate);
       int error = errno;
       close(path);
@@ -610,11 +639,8 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   }
   char link[64];
   path::format_proc_self_fd(link, sizeof link, pinned);
-  int fd;
-  {
-    threads::BlockingGuard bg(!(reopen & (O_NONBLOCK | O_PATH | O_DIRECTORY)));
-    fd = open(link, reopen);
-  }
+  // A FIFO waits in the helper, which keeps the pinned descriptor its link names.
+  int fd = fifo_waits(fifo, reopen) ? open_waiting(link, reopen, 0, pinned) : open_now(link, reopen);
   int error = errno;
   Hold hold(g_open_lock);
   std::erase(g_pending_opens, pinned);
@@ -670,7 +696,7 @@ int acquire_open(void* arg) {
   bool creating;
   int fd = open_known(r.path, flags, r.mode, creating);
   if (fd < 0) return errno;
-  if (!creating && needs_write(r.flags) && r.uid) {
+  if (r.op && !creating && needs_write(r.flags) && r.uid) {
     shm::Hold mode_guard(*g_open_mode_lock);
     if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
   }
@@ -679,8 +705,8 @@ int acquire_open(void* arg) {
     if (fstat(fd, &st)) return errno;
     if (S_ISDIR(st.st_mode)) return EISDIR;
   }
-  if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
-  if (!creating && needs_write(r.flags) && r.uid) {
+  if (r.op && flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  if (r.op && !creating && needs_write(r.flags) && r.uid) {
     shm::Hold mode_guard(*g_open_mode_lock);
     if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
   }
@@ -800,9 +826,13 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
       memcpy(&fd, CMSG_DATA(c), sizeof fd);
     else error = n < 0 ? errno : (msg.msg_flags & MSG_CTRUNC) ? EMFILE : EIO;
   }
+  // The guest's from its installation, recorded under g_open_lock as fork takes it too
+  // (open_before_fork): a child never has the descriptor without the record.
+  if (fd >= 0) fileport::set_guest_high(fd, true);
   close(receiver);
   if (fd >= 0 && (flags & O_TRUNC) && truncate_locked(fd, flags)) {
     error = errno;
+    fileport::set_guest_high(fd, false);
     close(fd);
     fd = -1;
   }
@@ -859,7 +889,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   uint32_t rdev;
   char image[path::kMax];
   if (disk_node(host_path, &raw, &rdev, image)) {
-    int fd = open(image, lflags & (O_ACCMODE | O_CLOEXEC));  // close-on-exec only if asked
+    int fd = open_now(image, lflags & (O_ACCMODE | O_CLOEXEC));  // close-on-exec only if asked
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
@@ -875,8 +905,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     struct stat st;
     if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
       return Sys::fail(d::EACCES_);
-    threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
-    return host(open(fifo, O_RDONLY | O_NOFOLLOW | (lflags & (O_NONBLOCK | O_CLOEXEC))));
+    const int how = O_RDONLY | O_NOFOLLOW | (lflags & (O_NONBLOCK | O_CLOEXEC));
+    return host(fifo_waits(true, how) ? open_waiting(fifo, how, 0) : open_now(fifo, how));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.
@@ -886,12 +916,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     char file[path::kMax];
     if (snprintf(file, sizeof file, "%s/../network-check.report", path::root()) >= static_cast<int>(sizeof file))
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | (lflags & O_CLOEXEC));
+    int fd = open_now(file, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | (lflags & O_CLOEXEC));
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
         st.st_nlink != 1 || st.st_size != 0) {
-      close(fd);
+      close_new_fd(fd);
       return Sys::fail(d::EACCES_);
     }
     return host(fd);
@@ -903,17 +933,17 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     char file[path::kMax];
     if (snprintf(file, sizeof file, "%s/../orientation-lock", path::root()) >= static_cast<int>(sizeof file))
       return Sys::fail(d::ENAMETOOLONG_);
-    int fd = open(file, O_WRONLY | O_CREAT | O_NOFOLLOW | (lflags & O_CLOEXEC), 0600);
+    int fd = open_now(file, O_WRONLY | O_CREAT | O_NOFOLLOW | (lflags & O_CLOEXEC), 0600);
     if (fd < 0) return host(fd);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
         st.st_nlink != 1) {
-      close(fd);
+      close_new_fd(fd);
       return Sys::fail(d::EACCES_);
     }
     if (ftruncate(fd, 0) != 0) {
       int err = errno;
-      close(fd);
+      close_new_fd(fd);
       return Sys::fail(d::err(err));
     }
     return host(fd);
@@ -961,7 +991,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
-  if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
+  if (!strcmp(host_path, "/dev/fsevents")) return host(open_now("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
@@ -977,7 +1007,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
                 : checked_write_open(open_name, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
-      close(fd);
+      close_new_fd(fd);
       return Sys::fail(d::err(error));
     }
   }
@@ -1309,6 +1339,14 @@ Sys duplicated(int from, int to, bool clofork = false) {
 // share this lock across fork and descriptor passing. Never hold it over a write.
 shm::Lock* g_status_lock;
 
+// The listener accept_now has made nonblocking for a moment, under g_status_lock (one at a
+// time, in every process): a guest's F_GETFL on it then waits for the lock and reads what
+// the guest set. ino 0: none.
+struct Accepting {
+  std::atomic<uint64_t> dev{0}, ino{0};
+};
+Accepting* g_accepting;
+
 // F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
 // is no file access time to maintain, so a Linux flag hidden from Darwin keeps
 // the bit across dup, fork and descriptor passing, and drops it on last close.
@@ -1384,7 +1422,7 @@ Sys do_fcntl(const uint64_t* a) {
       const int limit = guest_open_files();
       const int from = static_cast<int>(arg);
       if (from < 0 || from >= limit) return Sys::fail(d::EINVAL_);
-      return duplicated(fd, fileport::guest_dup([&] {
+      return duplicated(fd, fileport::guest_fd([&] {
         // Under the host's own limit the host numbers nothing past the guest's.
         if (limit >= host_open_files()) return fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, from);
         // Under a lower one of the guest's, a placeholder finds the number first: a duplicate
@@ -1423,7 +1461,7 @@ Sys do_fcntl(const uint64_t* a) {
       return host(r);
     }
     case 3: {
-      int r = fcntl(fd, F_GETFL);
+      int r = status_flags(fd);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
     case 4: {
@@ -2560,6 +2598,7 @@ bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_accepting = new (shm::alloc(sizeof(Accepting))) Accepting();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
 }
 
@@ -2581,8 +2620,47 @@ void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
 }
 
+// A descriptor's file status flags as the guest set them: O_NONBLOCK is not the guest's on
+// a listener accept_now has made nonblocking for a moment.
+int status_flags(int fd) {
+  int r = fcntl(fd, F_GETFL);
+  if (r >= 0 && (r & O_NONBLOCK) && g_accepting && g_accepting->ino.load(std::memory_order_acquire)) {
+    struct stat st;
+    if (!fstat(fd, &st) && st.st_ino == g_accepting->ino.load(std::memory_order_acquire) &&
+        st.st_dev == g_accepting->dev.load(std::memory_order_acquire)) {
+      shm::Hold hold(*g_status_lock);
+      r = fcntl(fd, F_GETFL);
+    }
+  }
+  return r;
+}
+
+// An accept that does not wait, on a listener the guest may have left blocking: its
+// O_NONBLOCK is set for the call alone, under g_status_lock, which F_SETFL and FIONBIO
+// take too, and F_GETFL reads around it (status_flags). EAGAIN when no connection waits.
+int accept_now(int ls, sockaddr* addr, socklen_t* len) {
+  int cur = fcntl(ls, F_GETFL);
+  if (cur < 0) return -1;
+  if (cur & O_NONBLOCK) return accept(ls, addr, len);
+  struct stat st;
+  if (fstat(ls, &st)) return -1;
+  shm::Hold hold(*g_status_lock);
+  cur = fcntl(ls, F_GETFL);
+  if (cur < 0) return -1;
+  if (cur & O_NONBLOCK) return accept(ls, addr, len);
+  g_accepting->dev.store(st.st_dev, std::memory_order_release);
+  g_accepting->ino.store(st.st_ino, std::memory_order_release);
+  fcntl(ls, F_SETFL, cur | O_NONBLOCK);
+  const int r = accept(ls, addr, len);
+  const int error = errno;
+  fcntl(ls, F_SETFL, cur);
+  g_accepting->ino.store(0, std::memory_order_release);
+  errno = error;
+  return r;
+}
+
 // A guest's number at fileport::kPrivate or above stops being the guest's with its close,
-// under fileport::making() as it became one (fileport::guest_dup): a fork copies both or
+// under fileport::making() as it became one (fileport::guest_fd): a fork copies both or
 // neither. The exec's sweeps hold making() already (close_swept_slot).
 //
 // The record goes before the descriptor: Linux frees the number at the start of a close that
@@ -2612,14 +2690,14 @@ int replace_guest_slot(int from, int to, int flags) {
     errno = EBADF;
     return -1;
   }
-  return fileport::guest_dup([&] {
+  return fileport::guest_fd([&] {
     Hold guard(fd_slot(to));
     return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
   });
 }
 
 // The guest's calls that make descriptors and never wait: the dispatcher makes them under
-// fileport::making(), as fileport::guest_dup does, and records what they made before a fork
+// fileport::making(), as fileport::guest_fd does, and records what they made before a fork
 // can copy it.
 bool makes_fds_at_once(int n) {
   switch (n) {
@@ -3146,7 +3224,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
     case B_open_extended: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated(static_cast<int>(a[0]), fileport::guest_dup([&] { return dup(static_cast<int>(a[0])); }));
+    case B_dup: return duplicated(static_cast<int>(a[0]), fileport::guest_fd([&] { return dup(static_cast<int>(a[0])); }));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       // Past the guest's table (do_fcntl's F_DUPFD): EBADF, as XNU's dup2.
@@ -3420,7 +3498,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
           int pfd[2], made;
           {
-            // The reader is the guest's: made and recorded as one (fileport::guest_dup).
+            // The reader is the guest's: made and recorded as one (fileport::guest_fd).
             std::shared_lock<std::shared_mutex> hold(fileport::making());
             made = pipe2(pfd, O_CLOEXEC);
             if (made == 0) fileport::set_guest_high(pfd[0], true);

@@ -1027,12 +1027,22 @@ int open_endpoint(bool commands, int flags) {
   std::lock_guard<std::mutex> hold(endpoints);
   if (!commands && pending < 0) { errno = ENXIO; return -1; }
   int fds[2];
-  if (pipe2(fds, O_CLOEXEC)) return -1;
+  int& guest = fds[commands ? 1 : 0];
+  {
+    // The guest's end is the guest's from its making (fileport::guest_fd).
+    std::shared_lock<std::shared_mutex> made(fileport::making());
+    if (pipe2(fds, O_CLOEXEC)) return -1;
+    fileport::set_guest_high(guest, true);
+  }
+  auto drop_guest = [&] {
+    fileport::set_guest_high(guest, false);
+    close(guest);
+  };
   int& worker = fds[commands ? 0 : 1];  // the worker's end, above the guest's descriptors
   worker = fileport::host_fd([&] { return worker; });
   if (worker < 0) {
     const int error = errno;
-    close(fds[commands ? 1 : 0]);
+    drop_guest();
     errno = error;
     return -1;
   }
@@ -1041,8 +1051,8 @@ int open_endpoint(bool commands, int flags) {
   if ((!commands && fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) ||
       ((flags & O_NONBLOCK) && fcntl(fds[commands ? 1 : 0], F_SETFL, O_NONBLOCK) < 0)) {
     int error = errno;
-    close(fds[0]);
-    close(fds[1]);
+    close(worker);
+    drop_guest();
     errno = error;
     return -1;
   }
@@ -1057,7 +1067,7 @@ int open_endpoint(bool commands, int flags) {
   if (error) {
     close(transport->commands);
     delete transport;
-    close(fds[0]);
+    drop_guest();
     close(fds[1]);
     errno = error;
     return -1;

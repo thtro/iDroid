@@ -435,6 +435,12 @@ void wake_cmd_watchers() {
   shm::futex_wake_all(&g_shared->cmd_generation);
 }
 
+// The guest's end of a device that it is not to have after all: its record goes first.
+void drop_guest(int fd) {
+  fileport::set_guest_high(fd, false);
+  close(fd);
+}
+
 int open_device(int accmode, bool cloexec, bool nonblock) {
   if (!g_shared) {
     errno = ENXIO;
@@ -477,10 +483,13 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       guest_fd = pair[1];
     }
   }
+  // The guest's end is the guest's from its making: recorded under g_devs_lock, which fork
+  // takes too (fileport::guest_fd).
+  fileport::set_guest_high(guest_fd, true);
   worker_fd = fileport::host_fd([&] { return worker_fd; });  // the device thread's, not the guest's
   if (worker_fd < 0) {
     const int err = errno;
-    close(guest_fd);
+    drop_guest(guest_fd);
     errno = err;
     return -1;
   }
@@ -505,7 +514,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     if (wake < 0) {
       const int err = errno;
       close(worker_fd);
-      close(guest_fd);
+      drop_guest(guest_fd);
       errno = err;
       return -1;
     }
@@ -518,7 +527,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       const int err = errno;
       close(wake);
       close(worker_fd);
-      close(guest_fd);
+      drop_guest(guest_fd);
       errno = err;
       return -1;
     }
@@ -535,7 +544,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   if (!d) {
     if (wake >= 0) close(wake);
     close(worker_fd);
-    close(guest_fd);
+    drop_guest(guest_fd);
     errno = ENOMEM;
     return -1;
   }
@@ -567,7 +576,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   if (err != 0) {
     if (wake >= 0) close(wake);
     close(worker_fd);
-    close(guest_fd);
+    drop_guest(guest_fd);
     delete d;
     errno = err;
     return -1;

@@ -88,9 +88,12 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
-  wifi::before_fork();
   hostlink::wifi_before_fork();
+  // The host links' threads take their locks above before fileport::making() (host_fd);
+  // a guest's call that makes a descriptor under making() can take wifi's below it (a
+  // PF_SYSTEM event socket), so wifi's comes after.
   fileport::before_fork();
+  wifi::before_fork();
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
@@ -126,9 +129,9 @@ pid_t fork_guest() {
   gpu::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
+  wifi::after_fork(child == 0);
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
-  wifi::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);

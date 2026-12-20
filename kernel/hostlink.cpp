@@ -1255,10 +1255,17 @@ int audio_open(bool cloexec) {
   // Records, so that a write is taken whole or not at all.
   int pair[2] = {-1, -1};
   // The link's end, made and kept as one (link_make); pair[1] is the guest's.
-  pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
+  pair[0] = link_make([&] {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    fileport::set_guest_high(pair[1], true);  // the guest's end, recorded as it is made
+    return pair[0];
+  });
   if (pair[0] < 0) {
     const int err = errno;
-    if (pair[1] >= 0) close(pair[1]);
+    if (pair[1] >= 0) {
+      fileport::set_guest_high(pair[1], false);
+      close(pair[1]);
+    }
     errno = err;
     return -1;
   }
@@ -1272,6 +1279,7 @@ int audio_open(bool cloexec) {
   pthread_attr_destroy(&attr);
   if (e != 0) {
     close_link_fd(pair[0]);
+    fileport::set_guest_high(pair[1], false);
     close(pair[1]);
     errno = e;
     return -1;
@@ -1494,10 +1502,17 @@ int volume_open(bool cloexec) {
   }
   int pair[2] = {-1, -1};
   // The link's end, made and kept as one (link_make); pair[1] is the guest's.
-  pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
+  pair[0] = link_make([&] {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    fileport::set_guest_high(pair[1], true);  // the guest's end, recorded as it is made
+    return pair[0];
+  });
   if (pair[0] < 0) {
     const int err = errno;
-    if (pair[1] >= 0) close(pair[1]);
+    if (pair[1] >= 0) {
+      fileport::set_guest_high(pair[1], false);
+      close(pair[1]);
+    }
     std::lock_guard<std::mutex> hold(g_volume_fds_lock);
     g_volume_opening = false;
     errno = err;
@@ -1513,6 +1528,7 @@ int volume_open(bool cloexec) {
   pthread_attr_destroy(&attr);
   if (e != 0) {
     close_link_fd(pair[0]);
+    fileport::set_guest_high(pair[1], false);
     close(pair[1]);
     {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);

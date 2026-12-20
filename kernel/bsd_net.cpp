@@ -23,6 +23,7 @@
 #include <atomic>
 #include <charconv>
 #include <climits>
+#include <poll.h>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -2144,7 +2145,10 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
       size_t fit = room >= at + kDarwinCmsgHeader ? (room - at - kDarwinCmsgHeader) / 4 : 0;
       fit = std::min(fit, n);
-      for (size_t i = fit; i < n; ++i) close(fds[i]);
+      for (size_t i = fit; i < n; ++i) {
+        fileport::set_guest_high(fds[i], false);
+        close(fds[i]);
+      }
       if (fit < n) *truncated = true;
       if (!fit) continue;
       uint32_t clen = static_cast<uint32_t>(kDarwinCmsgHeader + fit * 4);
@@ -2265,6 +2269,51 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
     errno = saved_errno;
   }
   return lo_sent(dst, dgram, r, size);
+}
+
+// When a blocking receive or accept on fd gives up: its SO_RCVTIMEO from now, in ms since
+// the monotonic epoch, or -1 for never (as the host's blocking call would).
+int64_t receive_deadline(int fd) {
+  timeval tv{};
+  socklen_t tl = sizeof tv;
+  if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) || (!tv.tv_sec && !tv.tv_usec)) return -1;
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec * 1000ll + now.tv_nsec / 1000000 + tv.tv_sec * 1000ll + (tv.tv_usec + 999) / 1000;
+}
+
+// Waits until fd is readable (a connection or a message is there). False with errno set when
+// interrupted (EINTR) or past the deadline (EAGAIN).
+bool wait_readable(int fd, int64_t deadline) {
+  int timeout = -1;
+  if (deadline >= 0) {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t left = deadline - (now.tv_sec * 1000ll + now.tv_nsec / 1000000);
+    if (left <= 0) {
+      errno = EAGAIN;
+      return false;
+    }
+    timeout = static_cast<int>(std::min<int64_t>(left, INT32_MAX));
+  }
+  pollfd ready{fd, POLLIN, 0};
+  const int r = poll(&ready, 1, timeout);
+  if (r == 0) errno = EAGAIN;
+  return r > 0;
+}
+
+// The descriptors a recvmsg installed (SCM_RIGHTS) are the guest's: recorded under the
+// fileport::making() the receive was made under.
+void note_rights(const msghdr& msg) {
+  for (const cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(const_cast<msghdr*>(&msg), const_cast<cmsghdr*>(c))) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    const size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < n; ++i) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(c) + i * sizeof fd, sizeof fd);
+      fileport::set_guest_high(fd, true);
+    }
+  }
 }
 
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
@@ -2427,15 +2476,43 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   ssize_t r;
   {
     threads::BlockingGuard bg(!(flags & MSG_DONTWAIT) && threads::fd_may_block(fd));
-    r = recvmsg(fd, &msg, flags);
-    if (r < 0 && errno == EFAULT) {
-      bool prepared = false;
-      for (int32_t i = 0; i < h.count; ++i) {
-        if (h.iov[i].iov_len &&
-            memobj::prepare_write(reinterpret_cast<uint64_t>(h.iov[i].iov_base), h.iov[i].iov_len))
-          prepared = true;
+    // Descriptors can come with it (there is a control buffer): the wait is poll's, and the
+    // receive that installs them does not wait and is made under fileport::making(), with
+    // them recorded as the guest's (fileport::guest_fd). Not with MSG_WAITALL, whose
+    // receive goes on waiting after the first data: it waits in the host's recvmsg as before.
+    const bool staged = control_room && !(flags & MSG_WAITALL);
+    const int status = staged ? fcntl(fd, F_GETFL) : -1;
+    const bool wait = staged && !(flags & MSG_DONTWAIT) && status >= 0 && !(status & O_NONBLOCK);
+    const int64_t deadline = wait ? receive_deadline(fd) : -1;
+    const msghdr initial = msg;
+    auto receive = [&] {
+      const int how = staged ? flags | MSG_DONTWAIT : flags;
+      ssize_t got = recvmsg(fd, &msg, how);
+      if (got < 0 && errno == EFAULT) {
+        bool prepared = false;
+        for (int32_t i = 0; i < h.count; ++i) {
+          if (h.iov[i].iov_len &&
+              memobj::prepare_write(reinterpret_cast<uint64_t>(h.iov[i].iov_base), h.iov[i].iov_len))
+            prepared = true;
+        }
+        if (prepared) {
+          msg = initial;
+          got = recvmsg(fd, &msg, how);
+        }
       }
-      if (prepared) r = recvmsg(fd, &msg, flags);
+      return got;
+    };
+    for (;;) {
+      if (staged) {
+        std::shared_lock<std::shared_mutex> hold(fileport::making());
+        r = receive();
+        if (r >= 0) note_rights(msg);
+      } else {
+        r = receive();
+      }
+      if (r >= 0 || !wait || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
+      if (!wait_readable(fd, deadline)) break;
+      msg = initial;
     }
   }
   if (r < 0) return Sys::fail(d::err(errno));
@@ -2611,13 +2688,28 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   if (dst && (!vm::range_in_guest(len, 4) || !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), kAddressMax))))
     return Sys::fail(d::EFAULT_);
   Address peer;
-  int conn = accept(fd, peer.ptr(), &peer.len);
+  // The wait for a connection is poll's. The accept itself does not wait, and is made under
+  // fileport::making() with the new descriptor recorded as the guest's (fileport::guest_fd):
+  // a fork waiting on a blocked accept would hold back every thread that makes a descriptor.
+  const int status = trap::status_flags(fd);
+  const bool wait = status >= 0 && !(status & O_NONBLOCK);
+  const int64_t deadline = wait ? receive_deadline(fd) : -1;
+  int conn;
+  for (;;) {
+    conn = fileport::guest_fd([&] {
+      peer.len = sizeof peer.storage;
+      return trap::accept_now(fd, peer.ptr(), &peer.len);
+    });
+    if (conn >= 0 || !wait || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
+    if (!wait_readable(fd, deadline)) break;
+  }
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
   if (!local && !loopback(peer.storage)) {
+    fileport::set_guest_high(conn, false);
     close(conn);
     return Sys::fail(d::err(ECONNABORTED));
   }

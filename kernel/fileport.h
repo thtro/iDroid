@@ -93,13 +93,16 @@ int host_fd(Make&& make) {
   return high;
 }
 
-// A duplicate for the guest (dup, dup2, dup3, F_DUPFD), recorded as the guest's if the host
-// numbered it at kPrivate or above. Made and recorded under making(), which fork takes
-// exclusively, so a child never has the descriptor without the record, nor the record
-// without the descriptor (close_guest_slot drops both under it too). Not for a caller that
-// holds making() itself: the exec's sweeps call the unlocked forms.
+// A descriptor for the guest (a dup, a socket, a pipe, an open that does not wait...),
+// recorded as the guest's if the host numbered it at kPrivate or above. Made and recorded
+// under making(), which fork takes exclusively, so a child never has the descriptor without
+// the record, nor the record without the descriptor (close_guest_slot drops both under it
+// too). `make` must not wait: a fork waiting for the lock holds back every other thread that
+// makes one. A call that can wait (accept, a FIFO's open, a recvmsg) waits first and makes
+// the descriptor only then (bsd_net's accept_socket and recvmsg, bsd.cpp's open_waiting).
+// Not for a caller that holds making() itself: the exec's sweeps call the unlocked forms.
 template <class Make>
-int guest_dup(Make&& make) {
+int guest_fd(Make&& make) {
   std::shared_lock<std::shared_mutex> hold(making());
   const int fd = make();
   if (fd >= kPrivate) set_guest_high(fd, true);
