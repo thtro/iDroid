@@ -49,8 +49,6 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 void reset_sync_after_fork();
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
-int guest_pipe2(int* fds, int flags);
-void close_exec_pipes();
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();

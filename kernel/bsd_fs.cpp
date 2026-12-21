@@ -2956,7 +2956,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int lflags = ((flags & d::O_NONBLOCK_) ? O_NONBLOCK : 0) |
                    ((flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
       int fds[2];
-      if (guest_pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
