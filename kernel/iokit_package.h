@@ -138,30 +138,28 @@ inline int connect_guest(const char* guest_socket) {
     char* slash = strrchr(host, '/');
     if (!slash) return -1;
     *slash = 0;
-    dir = ::open(host, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    dir = fileport::host_fd([&] { return ::open(host, O_PATH | O_DIRECTORY | O_CLOEXEC); });
     if (dir < 0) return -1;
     if (snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d/%s", dir, slash + 1) >=
         static_cast<int>(sizeof un.sun_path)) {
-      ::close(dir);
+      fileport::close_own(dir);
       return -1;
     }
   }
-  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  // Both ikernel's from their making (host_fd), before the connect may wait: the guest's dup2
+  // never lands on one while it is still in the guest's range.
+  int fd = fileport::host_fd([] { return ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
   if (fd >= 0) {
     const timeval limit = {kTimeoutSeconds, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&un), sizeof un) != 0) {
-      ::close(fd);
+      fileport::close_own(fd);
       fd = -1;
     }
   }
-  if (dir >= 0) ::close(dir);
-  if (fd < 0) return -1;
-  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  ::close(fd);
-  fileport::own(high);  // a service connection: ikernel's, kept until the client closes it
-  return high;
+  if (dir >= 0) fileport::close_own(dir);
+  return fd;  // a service connection: ikernel's, kept until the client closes it
 }
 
 // Opens a client's connection to a service: the descriptor to pass its methods on, or -1

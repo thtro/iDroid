@@ -44,8 +44,13 @@ class GpuHostPidfdTest(unittest.TestCase):
         front = bsd[start:bsd.index("  switch (n) {", start)]
         front = front.replace("Sys bsd(Ctx& c,", "Sys bsd_front(Ctx& c,", 1) + "  return Sys::ok();\n}\n"
         source = r'''
+#include <algorithm>
 #include <bitset>
 #include <cassert>
+#include <climits>
+#include <dirent.h>
+#include <functional>
+#include <sys/syscall.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -103,7 +108,7 @@ void necp_duplicated(int, int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, fd_slots[256];
 std::vector<int> g_pending_opens;
-''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "bool kernel_fd(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
+''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "bool kernel_fd(") + "\n" + function(bsd, "int host_open_files(") + "\n" + function(bsd, "void each_open_fd(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
 void file_actions(uint64_t fa, bool setexec, unsigned flags) {

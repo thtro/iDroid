@@ -21,8 +21,8 @@ inline constexpr rlim_t kOpenFiles = 32768;
 bool raise_open_files(rlimit& was, rlimit& now);
 
 // ikernel's own descriptors that no subsystem's list names (trap::kernel_fd has those): the
-// host links' and the devices' (host_fd), the GPU client's connections (host_fd, move_up), the
-// IOKit packages' (own). One bit a number, set when such a descriptor is made and cleared
+// host links', the devices', the GPU client's connections and the IOKit packages' (move_up,
+// as host_fd or a Placing moves them up). One bit a number, set when such a descriptor is made and cleared
 // when it is closed (close_own). A number counts only while it is open, and the guest's own
 // descriptors clear it (disown, when the guest is given one there), so a record left by a
 // close elsewhere cannot make a guest's descriptor ikernel's. Every other descriptor, at any
@@ -47,8 +47,10 @@ inline bool kernel_owned(int fd) {
 }
 
 // Closes one of ikernel's own descriptors: its record first, as the number is free from the
-// start of the close. Both under making(), shared: an exec's sweep, which takes it
-// exclusively, never finds the descriptor open and unrecorded between the two.
+// start of the close. Both under a Placing: an exec's sweep (making(), exclusively) never
+// finds the descriptor open and unrecorded between the two, and neither does the guest's
+// close or dup2 (placing(), shared), which would otherwise pass the ownership check and have
+// its new file closed here. Not under a Placing already, nor under placing() shared.
 inline int close_own(int fd);
 
 // Held shared while one of ikernel's threads makes a descriptor and moves it above the
@@ -62,10 +64,11 @@ inline std::shared_mutex& making() {
 }
 
 // Held exclusively by such a thread from making its descriptor until it is above the
-// guest's range (Placing), and shared by the guest's own close, dup2 and dup3 of a number
+// guest's range and recorded, and from dropping its record until it is closed (Placing,
+// close_own); shared by the guest's own close, dup2 and dup3 of a number
 // (trap::close_guest_slot, replace_guest_slot). The guest can name any number, also the one
 // ikernel's descriptor has for that moment: its close would close ikernel's, and its dup2
-// would put a file of its own there that ikernel then moved up as its own and closed. Taken
+// would put a file of its own there that ikernel then moved up as its own, or closed. Taken
 // after making(), never before it (an exec's sweep closes under making()).
 inline std::shared_mutex& placing() {
   static std::shared_mutex m;
@@ -77,12 +80,6 @@ inline std::shared_mutex& placing() {
 inline void renew_after_fork() {
   new (&making()) std::shared_mutex();
   new (&placing()) std::shared_mutex();
-}
-
-inline int close_own(int fd) {
-  std::shared_lock<std::shared_mutex> hold(making());
-  disown(fd);
-  return ::close(fd);
 }
 
 // Held by one of ikernel's threads from making its descriptors until they are above the
@@ -129,6 +126,12 @@ template <class Make>
 int host_fd(Make&& make) {
   Placing placing;
   return move_up(make());
+}
+
+inline int close_own(int fd) {
+  Placing placing;
+  disown(fd);
+  return ::close(fd);
 }
 
 bool is_endpoint(int fd);
