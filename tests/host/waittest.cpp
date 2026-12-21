@@ -21,6 +21,7 @@
 #include <new>
 #include <thread>
 
+#include "../../kernel/commpage.h"
 #include "../../kernel/shm.h"
 
 namespace idroid {
@@ -130,7 +131,10 @@ static void spin_wait_tests(std::atomic<uint32_t>* word) {
   check(!shm::spin_for_change(shm::SpinSite::kMachRcv, 1, word, 0, nullptr) && now() - t0 < 0.01,
         "no watch with a zero cap");
 
-  // A change within the cap is found without sleeping.
+  // A change within the cap is found without sleeping. Measure the counter's rate first: the
+  // first watch would otherwise spend its 20 ms calibration before polling, by when the change
+  // has already come, and pass with a loop that looks at the word once.
+  check(commpage::host_frequency() != 0, "the counter has a rate");
   shm::g_spin_cap_us = 200000;
   std::thread changer([word] {
     struct timespec ts = {0, 2 * 1000 * 1000};
