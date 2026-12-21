@@ -2603,12 +2603,14 @@ void reset_fd_slots_after_fork() {
 
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
+  std::shared_lock<std::shared_mutex> place(fileport::placing());
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] { return close(fd); });
 }
 
 int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
+  std::shared_lock<std::shared_mutex> place(fileport::placing());
   Hold guard(fd_slot(to));
   return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
 }

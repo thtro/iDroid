@@ -5,13 +5,17 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <shared_mutex>
+#include <thread>
 
 #include "../../kernel/fileport.h"
 #include "../../kernel/ipc.h"
@@ -263,7 +267,55 @@ static void limits(rlim_t soft, rlim_t hard) {
   reap(child);
 }
 
+// A helper thread makes its descriptors (host_fd) while a guest thread dup2s a file of its own
+// onto the same low numbers, as trap::replace_guest_slot does, under placing() shared. Neither
+// gets the other's: host_fd's comes back a socket, and the guest's stays its file until it
+// closes it itself.
+static void placing_race() {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    int p[2];
+    assert(!pipe(p));
+    const int guest_file = fcntl(p[0], F_DUPFD, 1500);
+    assert(guest_file >= 0);
+    struct stat want;
+    assert(!fstat(guest_file, &want));
+    const int low = dup(0);
+    assert(low >= 0);
+    close(low);
+    static std::atomic<bool> stop{false};
+    static std::atomic<int> bad{0};
+    std::thread helper([] {
+      for (int i = 0; i < 20000; ++i) {
+        const int fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+        struct stat st;
+        if (fd < fileport::kPrivate || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) bad.fetch_add(1);
+        if (fd >= 0) close(fd);
+      }
+      stop = true;
+    });
+    for (unsigned n = 0; !stop; ++n) {
+      const int to = low + static_cast<int>(n % 4);
+      {
+        std::shared_lock<std::shared_mutex> place(fileport::placing());
+        if (dup2(guest_file, to) != to) continue;
+      }
+      sched_yield();
+      struct stat st;
+      if (fstat(to, &st) || st.st_ino != want.st_ino || st.st_dev != want.st_dev) bad.fetch_add(1);
+      std::shared_lock<std::shared_mutex> place(fileport::placing());
+      close(to);
+    }
+    helper.join();
+    if (bad) fprintf(stderr, "placing race: %d crossed descriptors\n", bad.load());
+    _exit(bad ? 1 : 0);
+  }
+  reap(child);
+}
+
 int main() {
+  placing_race();
   rlimit was, now;
   assert(fileport::raise_open_files(was, now));
   if (was.rlim_cur >= fileport::kOpenFiles)

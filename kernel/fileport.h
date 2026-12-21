@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 
 namespace idroid::fileport {
@@ -35,10 +36,28 @@ inline int above_guest(int fd) {
 // guest's range, and exclusively by an exec's sweeps of that range (trap::close_on_exec, a
 // spawn's POSIX_SPAWN_CLOEXEC_DEFAULT): a sweep never finds one of ikernel's on its way up,
 // and never closes a number such a thread still means to close itself. A forked child
-// starts with a new one (after_fork): the threads that held it are the parent's.
+// starts with a new one (renew_after_fork).
 inline std::shared_mutex& making() {
   static std::shared_mutex m;
   return m;
+}
+
+// Held exclusively by such a thread from making its descriptor until it is above the
+// guest's range (host_fd), and shared by the guest's own close, dup2 and dup3 of a number
+// (trap::close_guest_slot, replace_guest_slot). The guest can name any number, also the one
+// ikernel's descriptor has for that moment: its close would close ikernel's, and its dup2
+// would put a file of its own there that ikernel then moved up as its own and closed. Taken
+// after making(), never before it (an exec's sweep closes under making()).
+inline std::shared_mutex& placing() {
+  static std::shared_mutex m;
+  return m;
+}
+
+// Right after fork, in the child: the threads that held either lock are the parent's, and
+// a copy may even have its inner mutex held by a thread that was waiting for it.
+inline void renew_after_fork() {
+  new (&making()) std::shared_mutex();
+  new (&placing()) std::shared_mutex();
 }
 
 // Where no number above the guest's range is free (a host limit at or below kPrivate, or
@@ -88,6 +107,7 @@ inline bool kept_low(int fd) {
 template <class Make>
 int host_fd(Make&& make) {
   std::shared_lock<std::shared_mutex> hold(making());
+  std::unique_lock<std::shared_mutex> place(placing());
   const int fd = make();
   if (fd < 0 || fd >= kPrivate) return fd;
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);

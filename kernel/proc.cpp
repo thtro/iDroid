@@ -114,6 +114,7 @@ pid_t fork_guest() {
     child = ::fork();
     saved_errno = errno;
   }
+  if (child == 0) fileport::renew_after_fork();
   vm::share_after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
