@@ -287,8 +287,8 @@ done:
     std::lock_guard<std::mutex> hold(g_devs_lock);
     std::erase(g_devs, d);
     refresh_has_writable_dev_locked();
-    close(d->sock);
-    if (d->wake_fd >= 0) close(d->wake_fd);
+    fileport::close_own(d->sock);
+    if (d->wake_fd >= 0) fileport::close_own(d->wake_fd);
   }
   delete d;
   return nullptr;
@@ -463,7 +463,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       int one = 1;
       if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
         const int err = errno;
-        close(pair[0]);
+        close(pair[0]);  // not recorded yet; close_own would wait for the Placing held here
         close(pair[1]);
         errno = err;
         return -1;
@@ -485,7 +485,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   }
   if (worker_fd < 0) {
     const int err = errno;
-    close(guest_fd);
+    fileport::close_own(guest_fd);
     errno = err;
     return -1;
   }
@@ -509,8 +509,8 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
     if (wake < 0) {
       const int err = errno;
-      close(worker_fd);
-      close(guest_fd);
+      fileport::close_own(worker_fd);
+      fileport::close_own(guest_fd);
       errno = err;
       return -1;
     }
@@ -521,9 +521,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
                     : write(worker_fd, &initial, sizeof initial);
     if (w != static_cast<ssize_t>(sizeof initial)) {
       const int err = errno;
-      close(wake);
-      close(worker_fd);
-      close(guest_fd);
+      fileport::close_own(wake);
+      fileport::close_own(worker_fd);
+      fileport::close_own(guest_fd);
       errno = err;
       return -1;
     }
@@ -538,9 +538,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
                                         have_stat ? gst.st_dev : 0, have_stat ? gst.st_ino : 0,
                                         have_stat};
   if (!d) {
-    if (wake >= 0) close(wake);
-    close(worker_fd);
-    close(guest_fd);
+    if (wake >= 0) fileport::close_own(wake);
+    fileport::close_own(worker_fd);
+    fileport::close_own(guest_fd);
     errno = ENOMEM;
     return -1;
   }
@@ -570,9 +570,9 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
       refresh_has_writable_dev_locked();
   }
   if (err != 0) {
-    if (wake >= 0) close(wake);
-    close(worker_fd);
-    close(guest_fd);
+    if (wake >= 0) fileport::close_own(wake);
+    fileport::close_own(worker_fd);
+    fileport::close_own(guest_fd);
     delete d;
     errno = err;
     return -1;
@@ -623,8 +623,8 @@ void after_fork(bool child) {
                                       });
         if (!seen) g_inherited_writable.push_back(InheritedId{d->guest_dev, d->guest_ino});
       }
-      close(d->sock);
-      if (d->wake_fd >= 0) close(d->wake_fd);
+      fileport::close_own(d->sock);
+      if (d->wake_fd >= 0) fileport::close_own(d->wake_fd);
       delete d;
     }
     g_devs.clear();

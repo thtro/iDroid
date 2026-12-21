@@ -2887,8 +2887,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     set_cwd(path::process_cwd());
   }
   // File actions (copied and validated in the parent before fork/exec).
-  // The numbers the actions name, through the guest's whole range (below fileport::kPrivate).
-  std::bitset<fileport::kPrivate> keep;
+  // The numbers the actions name, through the guest's whole table. On the stack: exec_image()
+  // does not return, so nothing on the heap here would be freed.
+  std::bitset<fileport::kOwnEnd> keep;
   const size_t fa_count = fa_actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
     const uint8_t* act = fa_actions.data() + i * 1040;
@@ -2901,8 +2902,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (nfd >= 0 && nfd < fileport::kPrivate) keep[nfd] = true;
-    } else if (fd >= 0 && fd < fileport::kPrivate && type != 1) keep[fd] = true;
+      if (nfd >= 0 && nfd < fileport::kOwnEnd) keep[nfd] = true;
+    } else if (fd >= 0 && fd < fileport::kOwnEnd && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {
@@ -2974,12 +2975,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     // As the exec's own sweep (trap::close_on_exec): with SETEXEC this process's host-link
     // threads go on, and make their descriptors (fileport::host_fd) before or after it.
     std::unique_lock<std::shared_mutex> hold(fileport::making());
-    for (int fd = 0; fd < fileport::kPrivate; ++fd)
-      if (!keep[fd] && fcntl(fd, F_GETFD) >= 0 && !trap::kernel_fd(fd)) {
+    trap::each_open_fd([&](int fd) {
+      if (fd < fileport::kOwnEnd && !keep[fd] && !trap::kernel_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);
       }
+    });
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent

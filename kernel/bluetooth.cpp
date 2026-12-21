@@ -297,7 +297,7 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
   if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
       (notice && send(fd, request, length, MSG_NOSIGNAL) != length)) {
-    close(fd);
+    fileport::close_own(fd);
     return -1;
   }
   return fd;
@@ -699,7 +699,7 @@ struct Central {
   Clock::time_point deadline = never;
 
   void reset() {
-    if (panel >= 0) close(std::exchange(panel, -1));
+    if (panel >= 0) fileport::close_own(std::exchange(panel, -1));
     stage = Idle;
     deadline = never;
   }
@@ -720,7 +720,7 @@ struct Central {
     // Release the real client immediately. Only the virtual procedure waits
     // for LE Create Connection Cancel or Reset, with no Android retries.
     if (stage == Initiating) {
-      if (panel >= 0) close(std::exchange(panel, -1));
+      if (panel >= 0) fileport::close_own(std::exchange(panel, -1));
       deadline = never;
       return true;
     }
@@ -805,13 +805,13 @@ void* serve(void* opaque) {
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
   int power = connect_panel('P');
-  if (power >= 0) close(power);
+  if (power >= 0) fileport::close_own(power);
   int scan = -1, inquiry = -1, visibility = -1, accessory = -1;
   bool offered = false, waiting = false;
   ClassicPairing classic;
   Central central;
   auto end_offer = [&] {
-    if (visibility >= 0) close(std::exchange(visibility, -1));
+    if (visibility >= 0) fileport::close_own(std::exchange(visibility, -1));
     waiting = false;
   };
   uint8_t packet[259];
@@ -821,7 +821,7 @@ void* serve(void* opaque) {
     if (state.inquiry != never) {
       auto now = Clock::now();
       if (now >= state.inquiry) {
-        if (inquiry >= 0) close(std::exchange(inquiry, -1));
+        if (inquiry >= 0) fileport::close_own(std::exchange(inquiry, -1));
         constexpr uint8_t complete[] = {4, 1, 1, 0};
         if (state.inquiry_complete && !send_event(events, complete, sizeof complete)) break;
         state.inquiry = never;
@@ -899,7 +899,7 @@ void* serve(void* opaque) {
         uint8_t record[10 + 248], result[258]{};
         ssize_t n = recv(inquiry, record, sizeof record, MSG_TRUNC);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (n <= 0) close(std::exchange(inquiry, -1));
+        if (n <= 0) fileport::close_own(std::exchange(inquiry, -1));
         else if (Clock::now() < state.inquiry) {
           unsigned size = inquiry_result(state.inquiry_mode, record, n, result);
           if (size && send_event(events, result, size)) {
@@ -912,7 +912,7 @@ void* serve(void* opaque) {
         ssize_t n = recv(scan, record, sizeof record, MSG_TRUNC);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) {
-          close(scan);
+          fileport::close_own(scan);
           scan = -1;
         } else {
           unsigned size = advertisement(record, n, reports);
@@ -950,7 +950,7 @@ void* serve(void* opaque) {
       if (!status[3]) {
         end_offer();
         offered = true;
-        if (inquiry >= 0) close(std::exchange(inquiry, -1));
+        if (inquiry >= 0) fileport::close_own(std::exchange(inquiry, -1));
         classic = {};
         classic.outgoing = true;
         memcpy(classic.address, packet + 4, 6);
@@ -985,7 +985,7 @@ void* serve(void* opaque) {
     bool reset = op == 0x0c03 && !event[6];
     if (reset) {
       central.reset();
-      if (accessory >= 0) close(std::exchange(accessory, -1));
+      if (accessory >= 0) fileport::close_own(std::exchange(accessory, -1));
     }
     if (!send_event(events, event, size)) break;
     // Opening Bluetooth settings on 24B156 enables page scan and starts
@@ -1012,29 +1012,29 @@ void* serve(void* opaque) {
       waiting = visibility >= 0;
     }
     if (searching != state.inquiring()) {
-      if (inquiry >= 0) close(inquiry);
+      if (inquiry >= 0) fileport::close_own(inquiry);
       inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
       if (inquiry >= 0 && wireless_iap) {
         // A displayed accessory can be selected after Inquiry Complete.
         // Keep its lifetime separate from the scan, up to reset or teardown.
         pollfd watch{accessory, POLLIN, 0};
-        if (accessory >= 0 && poll(&watch, 1, 0) > 0) close(std::exchange(accessory, -1));
+        if (accessory >= 0 && poll(&watch, 1, 0) > 0) fileport::close_own(std::exchange(accessory, -1));
         if (accessory < 0) accessory = connect_panel('J');
       }
     }
     if (active != state.discovering()) {
-      if (scan >= 0) close(scan);
+      if (scan >= 0) fileport::close_own(scan);
       scan = state.discovering() ? connect_panel() : -1;
     }
     have = 0;
   }
-  if (scan >= 0) close(scan);
-  if (inquiry >= 0) close(inquiry);
-  if (accessory >= 0) close(accessory);
-  if (visibility >= 0) close(visibility);
+  if (scan >= 0) fileport::close_own(scan);
+  if (inquiry >= 0) fileport::close_own(inquiry);
+  if (accessory >= 0) fileport::close_own(accessory);
+  if (visibility >= 0) fileport::close_own(visibility);
   central.reset();
-  close(commands);
-  close(events);
+  fileport::close_own(commands);
+  fileport::close_own(events);
   return nullptr;
 }
 
@@ -1050,7 +1050,7 @@ int open_endpoint(bool commands, int flags) {
   if (!commands && pending < 0) { errno = ENXIO; return -1; }
   int fds[2];
   int& guest = fds[commands ? 1 : 0];
-  auto drop_guest = [&] { close(guest); };
+  auto drop_guest = [&] { fileport::close_own(guest); };
   int& worker = fds[commands ? 0 : 1];  // the worker's end, above the guest's descriptors
   {
     // Made and moved up under one Placing: the guest's dup2 never lands on it in between.
@@ -1069,13 +1069,13 @@ int open_endpoint(bool commands, int flags) {
   if ((!commands && fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) ||
       ((flags & O_NONBLOCK) && fcntl(fds[commands ? 1 : 0], F_SETFL, O_NONBLOCK) < 0)) {
     int error = errno;
-    close(worker);
+    fileport::close_own(worker);
     drop_guest();
     errno = error;
     return -1;
   }
   if (commands) {
-    if (pending >= 0) close(pending);
+    if (pending >= 0) fileport::close_own(pending);
     pending = fds[0];
     return fds[1];
   }
@@ -1083,10 +1083,10 @@ int open_endpoint(bool commands, int flags) {
   pthread_t t;
   int error = create_host_thread(&t, nullptr, serve, transport);
   if (error) {
-    close(transport->commands);
+    fileport::close_own(transport->commands);
     delete transport;
     drop_guest();
-    close(fds[1]);
+    fileport::close_own(fds[1]);
     errno = error;
     return -1;
   }

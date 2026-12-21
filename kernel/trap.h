@@ -10,6 +10,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <ucontext.h>
 
 namespace idroid {
@@ -94,9 +95,15 @@ void open_after_fork(bool child);
 void reset_fd_slots_after_fork();
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
-// ikernel's own descriptors in the guest's range (below fileport::kPrivate), which neither an
-// exec nor a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT closes: the log, kevent's epoll and edge
-// duplicates, the kernel control and Wi-Fi event peers, the route watch, pending opens.
+// After a guest call: a descriptor it was given is the guest's, at any number (it clears any
+// record of ikernel's at that number, fileport::kernel_owned).
+void note_new_fds(int n, const uint64_t* a, const Sys& r);
+// Calls f(fd) for each descriptor this process has open (its /proc/self/fd), from a list
+// taken first, so f may close them.
+void each_open_fd(const std::function<void(int)>& f);
+// ikernel's own descriptors, which neither an exec nor a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT
+// closes: the log, kevent's epoll and edge duplicates, the kernel control and Wi-Fi event
+// peers, the route watch, pending opens, fileports, and those fileport::kernel_owned records.
 bool kernel_fd(int fd);
 // At exec: close the guest's descriptors marked close-on-exec, as XNU's exec does.
 void close_on_exec();

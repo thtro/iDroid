@@ -160,6 +160,7 @@ inline int connect_guest(const char* guest_socket) {
   if (fd < 0) return -1;
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   ::close(fd);
+  fileport::own(high);  // a service connection: ikernel's, kept until the client closes it
   return high;
 }
 
@@ -176,7 +177,7 @@ inline int open(const char* guest_socket, const std::string& cls, uint32_t pid, 
   bool broken;
   *result = exchange(fd, kOpen, pid, type, {}, cls, 0, 0, &scalars, &bytes, &broken);
   if (*result != 0) {
-    ::close(fd);
+    fileport::close_own(fd);
     return -1;
   }
   return fd;

@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <mutex>
@@ -19,6 +20,39 @@ namespace idroid::fileport {
 inline constexpr int kPrivate = 2000;
 inline constexpr rlim_t kOpenFiles = 32768;
 bool raise_open_files(rlimit& was, rlimit& now);
+
+// ikernel's own descriptors that no subsystem's list names (trap::kernel_fd has those): the
+// host links' and the devices' (host_fd), the GPU client's connections (host_fd, move_up), the
+// IOKit packages' (own). One bit a number, set when such a descriptor is made and cleared
+// when it is closed (close_own). A number counts only while it is open, and the guest's own
+// descriptors clear it (disown, when the guest is given one there), so a record left by a
+// close elsewhere cannot make a guest's descriptor ikernel's. Every other descriptor, at any
+// number, is the guest's. Without a lock: a fork copies it as it is.
+inline constexpr int kOwnEnd = static_cast<int>(kOpenFiles);
+inline std::atomic<uint64_t> g_own[kOwnEnd / 64];
+
+inline void own(int fd) {
+  if (fd >= 0 && fd < kOwnEnd)
+    g_own[fd / 64].fetch_or(uint64_t{1} << (fd % 64), std::memory_order_acq_rel);
+}
+
+inline void disown(int fd) {
+  if (fd >= 0 && fd < kOwnEnd)
+    g_own[fd / 64].fetch_and(~(uint64_t{1} << (fd % 64)), std::memory_order_acq_rel);
+}
+
+inline bool kernel_owned(int fd) {
+  return fd >= 0 && fd < kOwnEnd &&
+         (g_own[fd / 64].load(std::memory_order_acquire) & (uint64_t{1} << (fd % 64))) &&
+         fcntl(fd, F_GETFD) >= 0;
+}
+
+// Closes one of ikernel's own descriptors: its record first, as the number is free from the
+// start of the close.
+inline int close_own(int fd) {
+  disown(fd);
+  return ::close(fd);
+}
 
 // Held shared while one of ikernel's threads makes a descriptor and moves it above the
 // guest's range, and exclusively by an exec's sweeps of that range (trap::close_on_exec, a
@@ -109,13 +143,18 @@ class Placing {
 // free (a host limit at or below kPrivate, or all of them taken), `fd` stays where it is,
 // recorded (keep_low).
 inline int move_up(int fd) {
-  if (fd < 0 || fd >= kPrivate) return fd;
+  if (fd < 0) return fd;
+  if (fd >= kPrivate) {
+    own(fd);
+    return fd;
+  }
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (high < 0) {
     keep_low(fd);
     return fd;
   }
   ::close(fd);
+  own(high);
   return high;
 }
 

@@ -346,7 +346,7 @@ int dial() {
   const int fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); });
   if (fd >= 0 && !connect_host(fd)) {
     const int error = errno;
-    ::close(fd);
+    fileport::close_own(fd);
     errno = error;
     return -1;
   }
@@ -422,7 +422,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
     else bytes.clear();
   }
   if (ok && passed) *passed = got;
-  else if (got >= 0) ::close(got);
+  else if (got >= 0) fileport::close_own(got);
   return ok;
 }
 
@@ -475,7 +475,7 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open) {
   {
     std::lock_guard<std::mutex> hold(g_lock);
     if (*generation != g_generation) {
-      ::close(fd);
+      fileport::close_own(fd);
       return -2;
     }
     g_connecting.push_back(fd);
@@ -493,14 +493,14 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open) {
   auto it = std::find(g_connecting.begin(), g_connecting.end(), fd);
   if (it != g_connecting.end()) g_connecting.erase(it);
   if (!answered || rp.result != 0 || (!client && (region < 0 || !rp.client))) {
-    if (region >= 0) ::close(region);
-    ::close(fd);
+    if (region >= 0) fileport::close_own(region);
+    fileport::close_own(fd);
     return -1;
   }
   if (*generation != g_generation) {
     // The client ended under the handshake: this connection is of no one's.
-    if (region >= 0) ::close(region);
-    ::close(fd);
+    if (region >= 0) fileport::close_own(region);
+    fileport::close_own(fd);
     return -2;
   }
   g_refusals->store(0, std::memory_order_relaxed);
@@ -509,7 +509,7 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open) {
     g_key = rp.key;
     g_region_fd = region;
   } else if (region >= 0) {
-    ::close(region);
+    fileport::close_own(region);
   }
   g_busy.push_back(fd);
   *owner = g_client;
@@ -527,20 +527,20 @@ void give_connection(int fd, uint32_t generation, bool good) {
   // ends the client at the host, as any of its connections' ends does, so live attached sockets
   // stay pooled in g_idle rather than closing overflow ones.
   if (good && generation == g_generation) g_idle.push_back(fd);
-  else ::close(fd);
+  else fileport::close_own(fd);
 }
 
 // The client's end here (g_lock held): its connections closed, which is its close at the
 // host, the calls in flight on them let go. The window's range is the caller's to drop.
 void end_client() {
-  for (int fd : g_idle) ::close(fd);
+  for (int fd : g_idle) fileport::close_own(fd);
   g_idle.clear();
   // A call in flight holds its connection, and closes it as it returns. A handshake in
   // flight is shut down the same way: its owner sees the end and gives the connection up.
   for (int fd : g_busy) shutdown(fd, SHUT_RDWR);
   for (int fd : g_connecting) shutdown(fd, SHUT_RDWR);
   g_connecting.clear();
-  if (g_region_fd >= 0) ::close(g_region_fd);
+  if (g_region_fd >= 0) fileport::close_own(g_region_fd);
   g_region_fd = -1;
   g_client = g_key = 0;
   g_blocks.clear();
@@ -574,7 +574,7 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
 }
 
 void close_plain() {
-  for (int fd : g_plain_all) ::close(fd);
+  for (int fd : g_plain_all) fileport::close_own(fd);
   g_plain_all.clear();
   g_plain.clear();
 }
@@ -590,7 +590,7 @@ void give_plain(int fd, bool good) {
     return;
   }
   std::erase(g_plain_all, fd);
-  ::close(fd);
+  fileport::close_own(fd);
 }
 
 int take_plain() {
@@ -755,7 +755,7 @@ bool use_record(const char* host_path) {
   }
   std::vector<uint8_t> bytes((2u << 20) + sizeof(Record) + 1);
   ssize_t n = read(fd, bytes.data(), bytes.size());
-  ::close(fd);
+  fileport::close_own(fd);
   bytes.resize(n > 0 ? static_cast<size_t>(n) : 0);
   if (!adopt(host_path, bytes)) return false;
   g_table = shm::make<Table>();
@@ -792,10 +792,10 @@ bool use_host(const char* socket_path) {
       g_host_pidfd = pfd;
     } else if (pfd >= 0) {
       g_host_pidfd = fcntl(pfd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-      ::close(pfd);  // On failure has_host() uses the handshake PID.
+      ::close(pfd);  // Not recorded. On failure has_host() uses the handshake PID.
     }
   }
-  ::close(fd);
+  fileport::close_own(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
@@ -852,7 +852,7 @@ void write_corevideo_alignment() {
   if (int fd = ::open(file, O_RDONLY | O_CLOEXEC); fd >= 0) {
     char have[sizeof plist];
     const ssize_t got = read(fd, have, sizeof have);
-    ::close(fd);
+    fileport::close_own(fd);
     if (got == n && memcmp(have, plist, n) == 0) return;
   }
   mkdir(dir, 0755);
@@ -872,7 +872,7 @@ void write_corevideo_alignment() {
     }
     off += static_cast<size_t>(w);
   }
-  if (fd >= 0) ok = ::close(fd) == 0 && ok;
+  if (fd >= 0) ok = fileport::close_own(fd) == 0 && ok;
   if (ok) ok = rename(fresh, file) == 0;
   if (!ok) {
     logf("ikernel: cannot write %s (errno %d)", file, errno);
@@ -975,7 +975,7 @@ void reset_after_fork() {
   // Exec can also reach here without before_fork. Drop low slots before
   // file actions, closing only a descriptor that still names our backing.
   if (g_ram_fd < fileport::kPrivate) {
-    if (owns_low_ram_fd()) ::close(g_ram_fd);
+    if (owns_low_ram_fd()) fileport::close_own(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
   }
@@ -986,13 +986,13 @@ void reset_after_fork() {
     // only forgets its local reference (give_back checks the holder PID).
     give_back();
   } else {
-    for (int fd : g_idle) ::close(fd);
-    for (int fd : g_busy) ::close(fd);
-    for (int fd : g_connecting) ::close(fd);
+    for (int fd : g_idle) fileport::close_own(fd);
+    for (int fd : g_busy) fileport::close_own(fd);
+    for (int fd : g_connecting) fileport::close_own(fd);
     g_idle.clear();
     g_busy.clear();
     g_connecting.clear();
-    if (g_region_fd >= 0) ::close(g_region_fd);
+    if (g_region_fd >= 0) fileport::close_own(g_region_fd);
     g_region_fd = -1;
     g_client = g_key = 0;
     g_blocks.clear();
@@ -1158,7 +1158,7 @@ int g_display_pid = 0;
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
-    if (g_display_fd >= 0) ::close(g_display_fd);
+    if (g_display_fd >= 0) fileport::close_own(g_display_fd);
     g_display_fd = -1;
     g_display_pid = getpid();
   }
@@ -1166,7 +1166,7 @@ int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_
   if (g_display_fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(g_display_fd, op, in, out0);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
-    ::close(g_display_fd);
+    fileport::close_own(g_display_fd);
     g_display_fd = -1;
   }
   return r;
@@ -1215,7 +1215,7 @@ void frame_thread(bool compositor) {
   const int fd = dial();
   if (fd < 0) return;
   plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
-  ::close(fd);
+  fileport::close_own(fd);
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
@@ -1265,8 +1265,8 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
         if (backing < fileport::kPrivate) {
           struct stat st;
           if (fstat(backing, &st) < 0) {
-            ::close(backing);
-            ::close(link);
+            fileport::close_own(backing);
+            fileport::close_own(link);
             g_ram_fd = -1;
             return false;
           }
@@ -1277,9 +1277,9 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
         g_ram_polling = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfacePolling);
         g_ram_fd = backing;
       } else if (file >= 0) {
-        ::close(file);
+        fileport::close_own(file);
       }
-      ::close(link);
+      fileport::close_own(link);
     }
   }
   if (g_ram_fd < 0) return false;

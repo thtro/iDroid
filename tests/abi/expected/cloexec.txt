@@ -29,6 +29,42 @@ setrlimit 1024: 0
 dup2 to 2500: -1 errno 9
 F_DUPFD_CLOEXEC from 2500: -1 errno 22
 F_DUPFD from 2500: -1 errno 22
+setrlimit just past the lowest free: 0
+F_DUPFD from 0, the last number: 1
+F_DUPFD from 0, the lowest free: 1
+setrlimit 4096: 0
+dup2 to 2500 under 4096: 2500 errno 0
+2500 flags: 0
+FIOCLEX 2500: 0
+dup2 to 2600: 2600
+dup2 to 1999: 1999
+F_DUPFD_CLOEXEC from 1999: above 1999 1, flags 1
+high fork+execv 0: closed
+high fork+execv 1: open, close-on-exec 0
+high fork+execv 2: open, close-on-exec 0
+high fork+execv 3: closed
+high posix_spawn 0: closed
+high posix_spawn 1: open, close-on-exec 0
+high posix_spawn 2: open, close-on-exec 0
+high posix_spawn 3: closed
+high cloexec default 0: closed
+high cloexec default 1: open, close-on-exec 0
+high cloexec default 2: closed
+high cloexec default 3: closed
+open past 1999: 1
+dup2 onto it: 1
+FIOCLEX it: 0
+open past 1999 0: closed
+pipe2 past 1999: 1
+dup2 onto its write end: 1
+FIOCLEX that end: 0
+pipe2 past 1999 0: closed
+pipe2 past 1999 1: closed
+lock the file: 0
+setrlimit past it: 0
+F_DUPFD from 1999, none free: -1 errno 24
+F_DUPFD of the locked file, none free: -1 errno 24
+lock after EMFILE: held 1
 parent after: 1 1
 spawn waiter: 0
 read after exec: 0

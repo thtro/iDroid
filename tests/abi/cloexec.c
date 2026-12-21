@@ -163,6 +163,108 @@ int main(int argc, char** argv) {
   errno = 0;
   r = fcntl(byfcntl, F_DUPFD, 2500);
   REC("F_DUPFD from 2500", "%d errno %d", r < 0 ? -1 : 0, errno);
+  // Under a limit, an F_DUPFD from 0 still gives the lowest free number, even when that is the
+  // last one the limit leaves.
+  int lowest = dup(plain);
+  close(lowest);
+  struct rlimit last = {(rlim_t)lowest + 1, was.rlim_max};
+  REC("setrlimit just past the lowest free", "%d", setrlimit(RLIMIT_NOFILE, &last));
+  r = fcntl(plain, F_DUPFD, 0);
+  REC("F_DUPFD from 0, the last number", "%d", r == lowest);
+  if (r >= 0) close(r);
+  struct rlimit roomy = {(rlim_t)lowest + 8, was.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &roomy);
+  r = fcntl(plain, F_DUPFD, 0);
+  REC("F_DUPFD from 0, the lowest free", "%d", r == lowest);
+  if (r >= 0) close(r);
+  setrlimit(RLIMIT_NOFILE, &was);
+
+  // Under a limit past 2500 the numbers up there are the guest's too (ikernel keeps its own
+  // from 2000): a dup2 names one, an F_DUPFD from an occupied 1999 finds the next free, and an
+  // exec closes those marked close-on-exec and keeps the others, as below 2000. With nothing
+  // free below a limit just past that one, an F_DUPFD is EMFILE.
+  struct rlimit wide = {4096, was.rlim_max};
+  REC("setrlimit 4096", "%d", setrlimit(RLIMIT_NOFILE, &wide));
+  errno = 0;
+  r = dup2(plain, 2500);
+  REC("dup2 to 2500 under 4096", "%d errno %d", r, errno);
+  REC("2500 flags", "%d", fcntl(2500, F_GETFD));
+  REC("FIOCLEX 2500", "%d", ioctl(2500, FIOCLEX));
+  r = dup2(plain, 2600);
+  REC("dup2 to 2600", "%d", r);
+  r = dup2(plain, 1999);
+  REC("dup2 to 1999", "%d", r);
+  const int above = fcntl(plain, F_DUPFD_CLOEXEC, 1999);
+  REC("F_DUPFD_CLOEXEC from 1999", "above 1999 %d, flags %d", above > 1999, fcntl(above, F_GETFD));
+  int high[] = {2500, 2600, 1999, above};
+  // 0 2500 close-on-exec, 1 2600 not, 2 1999 not, 3 the F_DUPFD_CLOEXEC one.
+  fork_exec("high fork+execv", high, 4);
+  spawn("high posix_spawn", high, 4, NULL, NULL);
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addinherit_np(&fa, 1);
+  posix_spawn_file_actions_addinherit_np(&fa, 2600);
+  spawn("high cloexec default", high, 4, &fa, &attr);
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&attr);
+  // An open the system numbers past 1999 (every number below taken) is the guest's as well: a
+  // dup2 replaces it, and an exec closes it once it is close-on-exec.
+  static int opened[2100];
+  int nopened = 0, past = -1;
+  while (nopened < 2100) {
+    int f = open("/dev/null", O_RDONLY);
+    if (f < 0) break;
+    opened[nopened++] = f;
+    if (f > 1999) {
+      past = f;
+      break;
+    }
+  }
+  REC("open past 1999", "%d", past > 1999);
+  REC("dup2 onto it", "%d", past > 1999 && dup2(plain, past) == past);
+  REC("FIOCLEX it", "%d", ioctl(past, FIOCLEX));
+  int pastv[] = {past};
+  fork_exec("open past 1999", pastv, 1);
+  // So is a pipe2 pair numbered there: a dup2 replaces one end, and the exec closes both.
+  int pair2[2] = {-1, -1};
+  REC("pipe2 past 1999", "%d", pipe2(pair2, O_CLOEXEC) == 0 && pair2[0] > 1999 && pair2[1] > 1999);
+  REC("dup2 onto its write end", "%d", pair2[1] > 1999 && dup2(plain, pair2[1]) == pair2[1]);
+  REC("FIOCLEX that end", "%d", ioctl(pair2[1], FIOCLEX));
+  fork_exec("pipe2 past 1999", pair2, 2);
+  close(pair2[0]);
+  close(pair2[1]);
+  for (int i = 0; i < nopened; ++i) close(opened[i]);
+
+  // A record lock on a file outlives a failed F_DUPFD of its descriptor: no duplicate of the
+  // file was made and closed (Linux drops a process's locks on a file at any close of it).
+  char lockname[] = "/tmp/cloexec-lock.XXXXXX";
+  int locked = mkstemp(lockname);
+  struct flock lk = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  REC("lock the file", "%d", locked >= 0 ? fcntl(locked, F_SETLK, &lk) : -1);
+  struct rlimit tight = {(rlim_t)above + 1, was.rlim_max};
+  REC("setrlimit past it", "%d", setrlimit(RLIMIT_NOFILE, &tight));
+  errno = 0;
+  r = fcntl(plain, F_DUPFD, 1999);
+  REC("F_DUPFD from 1999, none free", "%d errno %d", r < 0 ? -1 : 0, errno);
+  errno = 0;
+  r = fcntl(locked, F_DUPFD, 1999);
+  REC("F_DUPFD of the locked file, none free", "%d errno %d", r < 0 ? -1 : 0, errno);
+  fflush(stdout);
+  pid_t checker = fork();
+  if (checker == 0) {  // another process asks who holds the file
+    struct flock q = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    _exit(fcntl(locked, F_GETLK, &q) == 0 && q.l_type == F_WRLCK && q.l_pid == getppid() ? 0 : 1);
+  }
+  int checked = -1;
+  REC("lock after EMFILE", "held %d",
+      checker > 0 && waitpid(checker, &checked, 0) == checker && WIFEXITED(checked) && !WEXITSTATUS(checked));
+  close(locked);
+  unlink(lockname);
+  close(2500);
+  close(2600);
+  close(1999);
+  close(above);
   setrlimit(RLIMIT_NOFILE, &was);
 
   // The parent's ends stay as they were.

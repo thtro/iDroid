@@ -2164,7 +2164,7 @@ std::mutex g_package_locks[16];
 std::mutex& package_lock(uint64_t connection) { return g_package_locks[connection % 16]; }
 
 void close_package(Connection& c) {
-  if (c.package_fd >= 0) close(c.package_fd);
+  if (c.package_fd >= 0) fileport::close_own(c.package_fd);
   c.package_fd = -1;
 }
 

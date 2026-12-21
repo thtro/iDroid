@@ -94,7 +94,7 @@ void close_link_fd(int fd) {
   if (fd < 0) return;
   std::lock_guard<std::mutex> hold(g_link_fds_lock);
   std::erase(g_link_fds, fd);
-  close(fd);
+  fileport::close_own(fd);
 }
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
@@ -729,7 +729,7 @@ int listen_tcp(int port, int backlog, const char* name, bool retry = false, bool
     if (!retry || error != EADDRINUSE)
       logf("ikernel: %s link: cannot listen on %s:%d: errno %d", name, bind_label, port, error);
     if (link) close_link_fd(ls);
-    else if (ls >= 0) close(ls);
+    else if (ls >= 0) fileport::close_own(ls);
     errno = error;
     return -1;
   }
@@ -875,11 +875,11 @@ void* battery_main(void*) {
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
-    close(fd);
+    fileport::close_own(fd);
     g_battery_client = -1;
   }
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
-  close(ls);
+  fileport::close_own(ls);
   g_battery_listener = -1;
   return nullptr;
 }
@@ -1081,14 +1081,14 @@ void* wifi_main(void*) {
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
       run_wifi_client_session(fd, wake, &cmd_cursor);
     std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
-    close(fd);
+    fileport::close_own(fd);
     g_wifi_client = -1;
   }
   g_wifi_stop.store(true, std::memory_order_release);
   wifi::wake_cmd_watchers();
   std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
-  if (ls >= 0) close(ls);
-  if (wake >= 0) close(wake);
+  if (ls >= 0) fileport::close_own(ls);
+  if (wake >= 0) fileport::close_own(wake);
   g_wifi_listener = g_wifi_wake = -1;
   return nullptr;
 }
@@ -1155,8 +1155,8 @@ void* torch_main(void*) {
   g_torch_stop.store(true, std::memory_order_release);
   torch::wake_cmd_watchers();
   std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-  close(s.ls);
-  close(s.wake);
+  fileport::close_own(s.ls);
+  fileport::close_own(s.wake);
   g_torch_listener = g_torch_wake = -1;
   return nullptr;
 }
@@ -1220,7 +1220,7 @@ int listen_unix(const char* path, const char* name, int backlog, bool link) {
   if (!ok) {
     logf("ikernel: %s link: cannot listen on %s: errno %d", name, path, listen_errno);
     if (link) close_link_fd(fd);
-    else if (fd >= 0) close(fd);
+    else if (fd >= 0) fileport::close_own(fd);
     return -1;
   }
   return fd;
@@ -1348,7 +1348,7 @@ int audio_open(bool cloexec) {
   pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
   if (pair[0] < 0) {
     const int err = errno;
-    if (pair[1] >= 0) close(pair[1]);
+    if (pair[1] >= 0) fileport::close_own(pair[1]);
     errno = err;
     return -1;
   }
@@ -1362,7 +1362,7 @@ int audio_open(bool cloexec) {
   pthread_attr_destroy(&attr);
   if (e != 0) {
     close_link_fd(pair[0]);
-    close(pair[1]);
+    fileport::close_own(pair[1]);
     errno = e;
     return -1;
   }
@@ -1373,7 +1373,7 @@ void links_before_fork() { g_link_fds_lock.lock(); }
 
 void links_after_fork(bool child) {
   if (child) {
-    for (int fd : g_link_fds) close(fd);
+    for (int fd : g_link_fds) fileport::close_own(fd);
     g_link_fds.clear();
   }
   g_link_fds_lock.unlock();
@@ -1391,7 +1391,7 @@ void volume_before_fork() { g_volume_fds_lock.lock(); }
 
 void volume_after_fork(bool child) {
   if (child && g_volume_listener >= 0) {
-    close(g_volume_listener);
+    fileport::close_own(g_volume_listener);
     g_volume_listener = -1;
   }
   g_volume_fds_lock.unlock();
@@ -1443,7 +1443,7 @@ void* volume_main(void* arg) {
       logf("ikernel: volume link: cannot listen on %s: errno %d", g_volume_socket, errno);
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
       if (g_volume_listener == ls) g_volume_listener = -1;
-      if (ls >= 0) close(ls);
+      if (ls >= 0) fileport::close_own(ls);
       ls = -1;
     } else {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
@@ -1561,7 +1561,7 @@ void* volume_main(void* arg) {
   {
     std::lock_guard<std::mutex> hold(g_volume_fds_lock);
     if (g_volume_listener == ls) g_volume_listener = -1;
-    if (ls >= 0) close(ls);
+    if (ls >= 0) fileport::close_own(ls);
   }
   close_link_fd(in);
   return nullptr;
@@ -1587,7 +1587,7 @@ int volume_open(bool cloexec) {
   pair[0] = link_make([&] { return socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0 ? pair[0] : -1; });
   if (pair[0] < 0) {
     const int err = errno;
-    if (pair[1] >= 0) close(pair[1]);
+    if (pair[1] >= 0) fileport::close_own(pair[1]);
     std::lock_guard<std::mutex> hold(g_volume_fds_lock);
     g_volume_opening = false;
     errno = err;
@@ -1603,7 +1603,7 @@ int volume_open(bool cloexec) {
   pthread_attr_destroy(&attr);
   if (e != 0) {
     close_link_fd(pair[0]);
-    close(pair[1]);
+    fileport::close_own(pair[1]);
     {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
       g_volume_opening = false;
@@ -1649,7 +1649,7 @@ bool serve_battery(const char* path) {
   pthread_attr_destroy(&attr);
   if (err != 0) {
     logf("ikernel: battery link: cannot start listener: errno %d", err);
-    close(fd);
+    fileport::close_own(fd);
     g_battery_listener = -1;
     unlink(path);
     return false;
@@ -1661,8 +1661,8 @@ void battery_before_fork() { g_battery_fds_lock.lock(); }
 
 void battery_after_fork(bool child) {
   if (child) {
-    if (g_battery_client >= 0) close(g_battery_client);
-    if (g_battery_listener >= 0) close(g_battery_listener);
+    if (g_battery_client >= 0) fileport::close_own(g_battery_client);
+    if (g_battery_listener >= 0) fileport::close_own(g_battery_listener);
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
@@ -1686,7 +1686,7 @@ void serve_wifi_client(int fd) {
   local_stop.store(true, std::memory_order_release);
   wifi::wake_cmd_watchers();
   if (have_wt) pthread_join(wt, nullptr);
-  if (wake >= 0) close(wake);
+  if (wake >= 0) fileport::close_own(wake);
 }
 
 bool serve_wifi(const char* path) {
@@ -1695,7 +1695,7 @@ bool serve_wifi(const char* path) {
   int wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
   if (wake < 0) {
     logf("ikernel: wifi link: cannot create eventfd: errno %d", errno);
-    close(fd);
+    fileport::close_own(fd);
     unlink(path);
     return false;
   }
@@ -1713,8 +1713,8 @@ bool serve_wifi(const char* path) {
   if (err != 0) {
     delete ctx;
     logf("ikernel: wifi link: cannot start command watcher: errno %d", err);
-    close(wake);
-    close(fd);
+    fileport::close_own(wake);
+    fileport::close_own(fd);
     g_wifi_listener = g_wifi_wake = -1;
     unlink(path);
     return false;
@@ -1731,8 +1731,8 @@ bool serve_wifi(const char* path) {
     g_wifi_stop.store(true, std::memory_order_release);
     wifi::wake_cmd_watchers();
     pthread_join(wt, nullptr);
-    close(wake);
-    close(fd);
+    fileport::close_own(wake);
+    fileport::close_own(fd);
     g_wifi_listener = g_wifi_wake = -1;
     unlink(path);
     return false;
@@ -1745,9 +1745,9 @@ void wifi_before_fork() { g_wifi_fds_lock.lock(); }
 
 void wifi_after_fork(bool child) {
   if (child) {
-    if (g_wifi_client >= 0) close(g_wifi_client);
-    if (g_wifi_listener >= 0) close(g_wifi_listener);
-    if (g_wifi_wake >= 0) close(g_wifi_wake);
+    if (g_wifi_client >= 0) fileport::close_own(g_wifi_client);
+    if (g_wifi_listener >= 0) fileport::close_own(g_wifi_listener);
+    if (g_wifi_wake >= 0) fileport::close_own(g_wifi_wake);
     g_wifi_client = g_wifi_listener = g_wifi_wake = -1;
   }
   g_wifi_fds_lock.unlock();
@@ -1759,7 +1759,7 @@ bool serve_torch(const char* path) {
   int wake = fileport::host_fd([&] { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); });
   if (wake < 0) {
     logf("ikernel: torch link: cannot create eventfd: errno %d", errno);
-    close(fd);
+    fileport::close_own(fd);
     unlink(path);
     return false;
   }
@@ -1771,8 +1771,8 @@ bool serve_torch(const char* path) {
   int err = create_host_thread(&wt, nullptr, torch_cmd_watch, reinterpret_cast<void*>(static_cast<intptr_t>(wake)));
   if (err != 0) {
     logf("ikernel: torch link: cannot start watcher: errno %d", err);
-    close(wake);
-    close(fd);
+    fileport::close_own(wake);
+    fileport::close_own(fd);
     g_torch_listener = g_torch_wake = -1;
     unlink(path);
     return false;
@@ -1788,8 +1788,8 @@ bool serve_torch(const char* path) {
     g_torch_stop.store(true, std::memory_order_release);
     torch::wake_cmd_watchers();
     pthread_join(wt, nullptr);
-    close(wake);
-    close(fd);
+    fileport::close_own(wake);
+    fileport::close_own(fd);
     g_torch_listener = g_torch_wake = -1;
     unlink(path);
     return false;
@@ -1802,7 +1802,7 @@ bool serve_torch(const char* path) {
 void TorchSession::clear_owner_watch() {
   if (owner_pidfd >= 0) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    close(owner_pidfd);
+    fileport::close_own(owner_pidfd);
     if (g_torch_owner_pidfd == owner_pidfd) g_torch_owner_pidfd = -1;
     owner_pidfd = -1;
   }
@@ -1842,7 +1842,7 @@ void TorchSession::drop_client() {
   if (client < 0) return;
   {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    close(client);
+    fileport::close_own(client);
     if (g_torch_client == client) g_torch_client = -1;
     client = -1;
   }
@@ -1898,12 +1898,12 @@ bool TorchSession::handle_poll(short ls_revents, short wake_revents, short clien
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
           timeval tv{2, 0};
           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-          if (client >= 0) close(client);
+          if (client >= 0) fileport::close_own(client);
           client = fd;
           if (ls == g_torch_listener) g_torch_client = fd;
           have = 0;
         } else {
-          close(fd);
+          fileport::close_own(fd);
           fd = -1;
         }
       }
@@ -1953,10 +1953,10 @@ void torch_before_fork() { g_torch_fds_lock.lock(); }
 
 void torch_after_fork(bool child) {
   if (child) {
-    if (g_torch_client >= 0) close(g_torch_client);
-    if (g_torch_listener >= 0) close(g_torch_listener);
-    if (g_torch_wake >= 0) close(g_torch_wake);
-    if (g_torch_owner_pidfd >= 0) close(g_torch_owner_pidfd);
+    if (g_torch_client >= 0) fileport::close_own(g_torch_client);
+    if (g_torch_listener >= 0) fileport::close_own(g_torch_listener);
+    if (g_torch_wake >= 0) fileport::close_own(g_torch_wake);
+    if (g_torch_owner_pidfd >= 0) fileport::close_own(g_torch_owner_pidfd);
     g_torch_client = g_torch_listener = g_torch_wake = g_torch_owner_pidfd = -1;
   }
   g_torch_fds_lock.unlock();
