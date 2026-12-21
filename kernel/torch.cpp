@@ -453,31 +453,36 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   }
   int worker_fd = -1;
   int guest_fd = -1;
-  int pair[2];
-  if (accmode == O_RDWR) {
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
-    int one = 1;
-    if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
-      const int err = errno;
-      close(pair[0]);
-      close(pair[1]);
-      errno = err;
-      return -1;
-    }
-    worker_fd = pair[0];
-    guest_fd = pair[1];
-  } else {
-    // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
-    if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
-    if (accmode == O_RDONLY) {
-      guest_fd = pair[0];
-      worker_fd = pair[1];
-    } else {
+  {
+    // The worker's end is the device thread's, not the guest's: made and moved above the
+    // guest's range under one Placing, so the guest's dup2 never lands on it in between.
+    fileport::Placing placing;
+    int pair[2];
+    if (accmode == O_RDWR) {
+      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+      int one = 1;
+      if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
+        const int err = errno;
+        close(pair[0]);
+        close(pair[1]);
+        errno = err;
+        return -1;
+      }
       worker_fd = pair[0];
       guest_fd = pair[1];
+    } else {
+      // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
+      if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
+      if (accmode == O_RDONLY) {
+        guest_fd = pair[0];
+        worker_fd = pair[1];
+      } else {
+        worker_fd = pair[0];
+        guest_fd = pair[1];
+      }
     }
+    worker_fd = fileport::move_up(worker_fd);
   }
-  worker_fd = fileport::host_fd([&] { return worker_fd; });  // the device thread's, not the guest's
   if (worker_fd < 0) {
     const int err = errno;
     close(guest_fd);

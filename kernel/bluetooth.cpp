@@ -1049,11 +1049,15 @@ int open_endpoint(bool commands, int flags) {
   std::lock_guard<std::mutex> hold(endpoints);
   if (!commands && pending < 0) { errno = ENXIO; return -1; }
   int fds[2];
-  if (pipe2(fds, O_CLOEXEC)) return -1;
   int& guest = fds[commands ? 1 : 0];
   auto drop_guest = [&] { close(guest); };
   int& worker = fds[commands ? 0 : 1];  // the worker's end, above the guest's descriptors
-  worker = fileport::host_fd([&] { return worker; });
+  {
+    // Made and moved up under one Placing: the guest's dup2 never lands on it in between.
+    fileport::Placing placing;
+    if (pipe2(fds, O_CLOEXEC)) return -1;
+    worker = fileport::move_up(worker);
+  }
   if (worker < 0) {
     const int error = errno;
     drop_guest();

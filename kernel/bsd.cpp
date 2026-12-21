@@ -3418,17 +3418,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return Sys::fail(d::EFAULT_);
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
           int pfd[2];
-          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          {
+            // Keep the write end open so the fsevents reader thread blocks idle instead of
+            // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer
+            // where it cannot move), so neither an exec's sweep nor the guest closes it. Made
+            // and moved up under one Placing: the guest's dup2 never lands on it in between.
+            fileport::Placing placing;
+            if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+            pfd[1] = fileport::move_up(pfd[1]);
+          }
           int32_t rfd = pfd[0];
           if (!copy_out(out_fd_ptr, &rfd, sizeof rfd)) {
             close(pfd[0]);
             close(pfd[1]);
             return Sys::fail(d::EFAULT_);
           }
-          // Keep the write end open so the fsevents reader thread blocks idle instead of
-          // spinning on EOF: ikernel's, above the guest's numbers (or known as a writer where
-          // it cannot move), so neither an exec's sweep nor the guest closes it.
-          fsevents::keep_writer(fileport::above_guest(pfd[1]));
+          fsevents::keep_writer(pfd[1]);
           fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
           return Sys::ok();
         }

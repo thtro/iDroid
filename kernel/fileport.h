@@ -20,18 +20,6 @@ inline constexpr int kPrivate = 2000;
 inline constexpr rlim_t kOpenFiles = 32768;
 bool raise_open_files(rlimit& was, rlimit& now);
 
-// A descriptor ikernel keeps for itself goes above the guest's range: an exec closes the
-// guest's close-on-exec descriptors below kPrivate, a spawn's POSIX_SPAWN_CLOEXEC_DEFAULT
-// all it is not told to keep, and a number left there can name a guest's file later. The
-// moved descriptor is close-on-exec; `fd` itself where it cannot be moved.
-inline int above_guest(int fd) {
-  if (fd < 0 || fd >= kPrivate) return fd;
-  const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
-  if (high < 0) return fd;
-  ::close(fd);
-  return high;
-}
-
 // Held shared while one of ikernel's threads makes a descriptor and moves it above the
 // guest's range, and exclusively by an exec's sweeps of that range (trap::close_on_exec, a
 // spawn's POSIX_SPAWN_CLOEXEC_DEFAULT): a sweep never finds one of ikernel's on its way up,
@@ -43,7 +31,7 @@ inline std::shared_mutex& making() {
 }
 
 // Held exclusively by such a thread from making its descriptor until it is above the
-// guest's range (host_fd), and shared by the guest's own close, dup2 and dup3 of a number
+// guest's range (Placing), and shared by the guest's own close, dup2 and dup3 of a number
 // (trap::close_guest_slot, replace_guest_slot). The guest can name any number, also the one
 // ikernel's descriptor has for that moment: its close would close ikernel's, and its dup2
 // would put a file of its own there that ikernel then moved up as its own and closed. Taken
@@ -100,15 +88,27 @@ inline bool kept_low(int fd) {
   return was.set && !fstat(fd, &st) && st.st_dev == was.dev && st.st_ino == was.ino;
 }
 
-// A descriptor for one of ikernel's own threads (a host link's listener, client, wake-up or
-// lock file, a device's worker end): `make` creates it and it comes back above the guest's
-// range, or recorded where it is (keep_low) where no number up there is free. -1 with errno
-// set where `make` fails. `make` must not wait.
-template <class Make>
-int host_fd(Make&& make) {
-  std::shared_lock<std::shared_mutex> hold(making());
-  std::unique_lock<std::shared_mutex> place(placing());
-  const int fd = make();
+// Held by one of ikernel's threads from making its descriptors until they are above the
+// guest's range (move_up): making() shared, placing() exclusively. Nothing made under it
+// may wait (a connect, a reply): make the descriptor here and use it after.
+class Placing {
+ public:
+  Placing() : hold_(making()), place_(placing()) {}
+  Placing(const Placing&) = delete;
+  Placing& operator=(const Placing&) = delete;
+
+ private:
+  std::shared_lock<std::shared_mutex> hold_;
+  std::unique_lock<std::shared_mutex> place_;
+};
+
+// Moves a descriptor ikernel keeps for itself above the guest's range, under a Placing: an
+// exec closes the guest's close-on-exec descriptors below kPrivate, a spawn's
+// POSIX_SPAWN_CLOEXEC_DEFAULT all it is not told to keep, and a number left there can name
+// a guest's file later. The moved descriptor is close-on-exec. Where no number up there is
+// free (a host limit at or below kPrivate, or all of them taken), `fd` stays where it is,
+// recorded (keep_low).
+inline int move_up(int fd) {
   if (fd < 0 || fd >= kPrivate) return fd;
   const int high = fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (high < 0) {
@@ -117,6 +117,16 @@ int host_fd(Make&& make) {
   }
   ::close(fd);
   return high;
+}
+
+// A descriptor for one of ikernel's own threads (a host link's listener, client, wake-up or
+// lock file, a GPU connection): `make` creates it and it comes back above the guest's range
+// (move_up). -1 with errno set where `make` fails. `make` must not wait. Where a thread
+// makes more than one descriptor at once (a pipe, a socketpair), it holds a Placing itself.
+template <class Make>
+int host_fd(Make&& make) {
+  Placing placing;
+  return move_up(make());
 }
 
 bool is_endpoint(int fd);

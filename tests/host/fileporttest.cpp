@@ -267,14 +267,22 @@ static void limits(rlim_t soft, rlim_t hard) {
   reap(child);
 }
 
-// A helper thread makes its descriptors (host_fd) while a guest thread dup2s a file of its own
-// onto the same low numbers, as trap::replace_guest_slot does, under placing() shared. Neither
-// gets the other's: host_fd's comes back a socket, and the guest's stays its file until it
-// closes it itself.
+// A helper thread makes its descriptors while a guest thread dup2s a file of its own onto the
+// same low numbers, as trap::replace_guest_slot does, under placing() shared. The helper makes
+// one at a time (host_fd) or a pipe at once under its own Placing, moving one end up and
+// closing the other, as a device's worker end does. Neither gets the other's: the helper's
+// comes back above the guest's range and its own kind, and the guest's stays its file until
+// it closes it itself. Needs numbers above the guest's range (run after raise_open_files).
 static void placing_race() {
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {
+    rlimit limit;
+    assert(!getrlimit(RLIMIT_NOFILE, &limit));
+    if (limit.rlim_cur <= static_cast<rlim_t>(fileport::kPrivate) + 64) {
+      fprintf(stderr, "placing race: skipped, descriptor limit %llu\n", (unsigned long long)limit.rlim_cur);
+      _exit(0);
+    }
     int p[2];
     assert(!pipe(p));
     const int guest_file = fcntl(p[0], F_DUPFD, 1500);
@@ -288,9 +296,23 @@ static void placing_race() {
     static std::atomic<int> bad{0};
     std::thread helper([] {
       for (int i = 0; i < 20000; ++i) {
-        const int fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+        int fd;
+        bool pipe_end = i % 2;
+        if (!pipe_end) {
+          fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); });
+        } else {
+          fileport::Placing placing;
+          int ends[2];
+          if (pipe2(ends, O_CLOEXEC)) {
+            fd = -1;
+          } else {
+            fd = fileport::move_up(ends[1]);
+            close(ends[0]);
+          }
+        }
         struct stat st;
-        if (fd < fileport::kPrivate || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) bad.fetch_add(1);
+        if (fd < fileport::kPrivate || fstat(fd, &st) || (pipe_end ? !S_ISFIFO(st.st_mode) : !S_ISSOCK(st.st_mode)))
+          bad.fetch_add(1);
         if (fd >= 0) close(fd);
       }
       stop = true;
@@ -315,11 +337,11 @@ static void placing_race() {
 }
 
 int main() {
-  placing_race();
   rlimit was, now;
   assert(fileport::raise_open_files(was, now));
   if (was.rlim_cur >= fileport::kOpenFiles)
     assert(now.rlim_cur == was.rlim_cur && now.rlim_max == was.rlim_max);
+  placing_race();
   shm::init();
   limits(1024, 1024);
   if (now.rlim_max >= 4096) limits(512, 4096);

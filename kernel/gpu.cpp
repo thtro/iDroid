@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string_view>
 
 #include "fileport.h"
@@ -342,14 +343,14 @@ bool connect_host(int fd) {
 // A connection to the host: the client's pooled ones, the display's (kept across an exec,
 // as the pid stays) and the frame thread's, above the guest's descriptors.
 int dial() {
-  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  const int fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); });
   if (fd >= 0 && !connect_host(fd)) {
     const int error = errno;
     ::close(fd);
     errno = error;
     return -1;
   }
-  return fileport::above_guest(fd);
+  return fd;
 }
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
@@ -386,12 +387,31 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   reply.msg_controllen = sizeof control;
   // WaitCompletions can sleep indefinitely when exec has stopped the
   // submitting threads. Discard the connection along with its pending reply.
-  do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
-  while (n < 0 && errno == EINTR && !thread_ending());
-  if (n < 0) return false;  // No control message was received.
+  // A reply that can carry a descriptor (`passed`) is taken once it is there, under a
+  // Placing: the descriptor lands in the guest's range and goes above it (move_up) before
+  // the guest's dup2 can land on its number. The wait for it holds no lock.
   int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+  for (;;) {
+    if (passed) {
+      pollfd ready{fd, POLLIN, 0};
+      if (poll(&ready, 1, -1) < 0) {
+        if (errno == EINTR && !thread_ending()) continue;
+        return false;
+      }
+    }
+    std::optional<fileport::Placing> placing;
+    if (passed) placing.emplace();
+    do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC | (passed ? MSG_DONTWAIT : 0));
+    while (n < 0 && errno == EINTR && !thread_ending());
+    if (n < 0 && passed && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+    if (n < 0) return false;  // No control message was received.
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+        memcpy(&got, CMSG_DATA(cm), sizeof got);
+        if (passed) got = fileport::move_up(got);
+      }
+    break;
+  }
   bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
@@ -583,10 +603,9 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
-    fd = fileport::above_guest(fd);
+    fd = fileport::host_fd([] { return socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); });
+    if (fd < 0) return -1;
     g_plain_all.push_back(fd);
   }
   if (connect_host(fd)) return fd;
@@ -767,6 +786,7 @@ bool use_host(const char* socket_path) {
   if (ok && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
     g_host_pid = peer.pid;
     // Guest CLOEXEC_DEFAULT cleanup closes unnamed low descriptors on spawn.
+    fileport::Placing placing;  // the guest's dup2 never lands on the pidfd before it moves up
     const int pfd = pidfd::open(peer.pid);
     if (pfd >= fileport::kPrivate) {
       g_host_pidfd = pfd;
@@ -1241,7 +1261,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        int backing = fileport::above_guest(file);
+        int backing = file;  // above the guest's range already (exchange)
         if (backing < fileport::kPrivate) {
           struct stat st;
           if (fstat(backing, &st) < 0) {
